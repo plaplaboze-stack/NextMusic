@@ -1,6 +1,6 @@
 # NextMusic
 
-An autonomous Android music player featuring an on-device **PRO v5** vector recommendation engine, Camelot harmonic DJ mixing, Crowd Wisdom enrichment, and an Apple-inspired **Liquid Glass** UI (React + WebView).
+An autonomous Android music player featuring an on-device **PRO v5** vector recommendation engine, Camelot harmonic DJ mixing, Crowd Wisdom enrichment, and an very original Apple-inspired **Liquid Glass** *the audience claps loudly with delight*.
 
 ## Key Features
 
@@ -36,7 +36,7 @@ Make sure Android SDK tools (`aapt2`, `d8`, `apksigner`, `android-34.jar`) and `
 
     ./scripts/build-apk.sh
 
-## Optional: Google OAuth Client ID (Private YouTube Playlist Sync)
+REQUIRES Google OAuth Client ID (Private YouTube Playlist Sync)
 
 Search, playback, lyrics, local audio files, Crowd Wisdom, and AI recommendations work immediately in **Guest Mode** without any API key or login.
 
@@ -48,3 +48,4 @@ If you want to import and sync your private YouTube Music playlists and liked so
    - Under **Audience**, select **External**, then add your Gmail address under **Test users**.
 4. Go to **Clients → Create Client**, select **Web application**, and add `http://localhost:8000` to both **Authorized JavaScript origins** and **Authorized redirect URIs**.
 5. Copy the generated **Client ID** (`...apps.googleusercontent.com`) and paste it into NextMusic (**Client ID** on the Welcome screen or in **Settings**).
+The search engine in the cloud console is helpful in this regard.
