@@ -32,6 +32,11 @@ public class AppDatabase extends SQLiteOpenHelper {
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS custom_playlists (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, privacy TEXT DEFAULT 'private', yt_id TEXT, tracks_json TEXT NOT NULL, ts INTEGER NOT NULL)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS artist_coplay (artist_a TEXT NOT NULL, artist_b TEXT NOT NULL, weight REAL DEFAULT 1.0, ts INTEGER NOT NULL, PRIMARY KEY (artist_a, artist_b))");
         try { getWritableDatabase().execSQL("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''"); } catch (Throwable ignored) {}
+        try { getWritableDatabase().execSQL("ALTER TABLE tracks_cache ADD COLUMN added_ts INTEGER DEFAULT 0"); } catch (Throwable ignored) {}
+        try {
+            long initNow = System.currentTimeMillis() / 1000L;
+            getWritableDatabase().execSQL("UPDATE tracks_cache SET added_ts = COALESCE(NULLIF(last_played_ts, 0), (SELECT MIN(ts) FROM events WHERE events.video_id = tracks_cache.video_id), ?) WHERE COALESCE(added_ts, 0) = 0", new Object[]{initNow});
+        } catch (Throwable ignored) {}
         importInitialSnapshotIfEmpty();
     }
 
@@ -155,14 +160,15 @@ public class AppDatabase extends SQLiteOpenHelper {
             int addS = ("skip_early".equals(evType) || "skip_dislike".equals(evType)) ? 1 : 0;
             long lp = ("play_start".equals(evType) || "manual_play".equals(evType)) ? now : 0;
             db.execSQL(
-                "INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source, play_count, skip_early_count, last_played_ts, taste_score, cooldown_until) VALUES (?, ?, ?, ?, ?, 'live', ?, ?, ?, ?, ?) " +
+                "INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source, play_count, skip_early_count, last_played_ts, taste_score, cooldown_until, added_ts) VALUES (?, ?, ?, ?, ?, 'live', ?, ?, ?, ?, ?, ?) " +
                 "ON CONFLICT(video_id) DO UPDATE SET title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks_cache.title END, " +
                 "artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks_cache.artist END, " +
                 "thumb = CASE WHEN excluded.thumb != '' THEN excluded.thumb ELSE tracks_cache.thumb END, " +
+                "added_ts = CASE WHEN COALESCE(tracks_cache.added_ts, 0) = 0 THEN excluded.added_ts ELSE tracks_cache.added_ts END, " +
                 "play_count = tracks_cache.play_count + ?, skip_early_count = tracks_cache.skip_early_count + ?, " +
                 "last_played_ts = CASE WHEN ? > 0 THEN ? ELSE tracks_cache.last_played_ts END, " +
                 "taste_score = tracks_cache.taste_score + ?, cooldown_until = MAX(COALESCE(tracks_cache.cooldown_until, 0), ?)",
-                new Object[]{vid, title, artist, thumb, fb, addP, addS, lp, w, cdUntil, addP, addS, lp, lp, w, cdUntil}
+                new Object[]{vid, title, artist, thumb, fb, addP, addS, lp, w, cdUntil, now, addP, addS, lp, lp, w, cdUntil}
             );
         }
         updateClusterWeightsFromEvent(vid, evType);
@@ -182,9 +188,9 @@ public class AppDatabase extends SQLiteOpenHelper {
                 String vid = tr.optString("id", "").trim();
                 if (vid.isEmpty() || !seen.add(vid)) continue;
                 db.execSQL(
-                    "INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source) VALUES (?, ?, ?, ?, ?, ?) " +
-                    "ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, artist=excluded.artist, thumb=CASE WHEN excluded.thumb!='' THEN excluded.thumb ELSE tracks_cache.thumb END",
-                    new Object[]{vid, tr.optString("title", "").trim(), tr.optString("artist", "Nieznany").trim(), tr.optString("thumb"), tr.optString("fallbackThumb"), tr.optString("source", "ytmusic")}
+                    "INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source, added_ts) VALUES (?, ?, ?, ?, ?, ?, ?) " +
+                    "ON CONFLICT(video_id) DO UPDATE SET title=excluded.title, artist=excluded.artist, thumb=CASE WHEN excluded.thumb!='' THEN excluded.thumb ELSE tracks_cache.thumb END, added_ts=CASE WHEN COALESCE(tracks_cache.added_ts, 0)=0 THEN excluded.added_ts ELSE tracks_cache.added_ts END",
+                    new Object[]{vid, tr.optString("title", "").trim(), tr.optString("artist", "Nieznany").trim(), tr.optString("thumb"), tr.optString("fallbackThumb"), tr.optString("source", "ytmusic"), System.currentTimeMillis() / 1000L}
                 );
             }
             db.setTransactionSuccessful();
@@ -891,6 +897,54 @@ public class AppDatabase extends SQLiteOpenHelper {
             c.close();
         } catch (Throwable ignored) {}
         return out;
+    }
+
+
+    public synchronized void registerIndexedTrack(JSONObject tr, long addedTs) {
+        if (tr == null) return;
+        String vid = tr.optString("id", tr.optString("video_id", "")).trim();
+        if (vid.isEmpty()) return;
+        try {
+            getWritableDatabase().execSQL(
+                "INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source, added_ts) VALUES (?, ?, ?, ?, ?, 'analyzed', ?) " +
+                "ON CONFLICT(video_id) DO UPDATE SET added_ts = CASE WHEN COALESCE(tracks_cache.added_ts, 0) = 0 THEN excluded.added_ts ELSE tracks_cache.added_ts END",
+                new Object[]{vid, tr.optString("title", ""), tr.optString("artist", "Nieznany"), tr.optString("thumb", ""), tr.optString("fallbackThumb", ""), addedTs}
+            );
+        } catch (Throwable ignored) {}
+    }
+
+    public synchronized void deleteTracksByIds(Collection<String> ids) {
+        if (ids == null || ids.isEmpty()) return;
+        SQLiteDatabase db = getWritableDatabase();
+        db.beginTransaction();
+        try {
+            for (String vid : ids) {
+                if (vid == null || vid.isEmpty()) continue;
+                db.delete("tracks_cache", "video_id=?", new String[]{vid});
+                db.delete("crowd_links", "source_id=? OR target_id=?", new String[]{vid, vid});
+                db.delete("track_crowd_tags", "video_id=?", new String[]{vid});
+                db.delete("rec_impressions", "video_id=?", new String[]{vid});
+            }
+            db.setTransactionSuccessful();
+        } catch (Throwable ignored) {} finally { db.endTransaction(); }
+    }
+
+    public synchronized Set<String> findAndDeleteStaleUnplayed(long maxAgeSeconds) {
+        Set<String> stale = new HashSet<>();
+        long cutoff = (System.currentTimeMillis() / 1000L) - maxAgeSeconds;
+        try {
+            Cursor c = getReadableDatabase().rawQuery(
+                "SELECT video_id FROM tracks_cache WHERE play_count = 0 AND last_played_ts = 0 AND taste_score <= 0.0 AND source NOT IN ('liked', 'playlist') AND added_ts > 0 AND added_ts <= ?",
+                new String[]{String.valueOf(cutoff)}
+            );
+            while (c.moveToNext()) {
+                String vid = c.getString(0);
+                if (vid != null && !vid.isEmpty()) stale.add(vid);
+            }
+            c.close();
+            if (!stale.isEmpty()) deleteTracksByIds(stale);
+        } catch (Throwable ignored) {}
+        return stale;
     }
 
     private int scalarInt(String sql) {

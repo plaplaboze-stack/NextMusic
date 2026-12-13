@@ -18,7 +18,7 @@ public class BackgroundWorker {
     private final LinkedList<JSONObject> recentResults = new LinkedList<>(), failedItems = new LinkedList<>();
     private final Set<String> seenIds = Collections.synchronizedSet(new HashSet<>()), crawledArtists = Collections.synchronizedSet(new HashSet<>());
     private final Map<String, JSONObject> artistProgress = new LinkedHashMap<>();
-    public volatile int processedCount = 0; private int unsaved = 0;
+    public volatile int processedCount = 0; private int unsaved = 0; private long lastPruneTs = 0L;
     public volatile String currentTrack = "", currentStage = "", pausedReason = "", lastAdded = "";
     public volatile boolean active = false, continuous = false, pausedByUser = false;
     public volatile int minBatteryPct = 20, batchSize = 5;
@@ -31,6 +31,7 @@ public class BackgroundWorker {
         loadConfig();
         try { db.getWritableDatabase().delete("worker_pending", "lower(payload_json) LIKE '%sound ideas%' OR lower(payload_json) LIKE '%sound effects%'", null); } catch (Throwable ignored) {}
         for (JSONObject saved : db.loadPendingQueue()) enqueue(saved);
+        new Thread(() -> { try { Thread.sleep(3500); eng.pruneUnplayedOlderThan(db, 90L * 86400L); lastPruneTs = System.currentTimeMillis() / 1000L; } catch (Throwable ignored) {} }, "PruneInit").start();
         Thread t = new Thread(this::loop, "PulseWorker"); t.setDaemon(true); t.start();
     }
 
@@ -242,6 +243,11 @@ public class BackgroundWorker {
     private void loop() {
         while (true) {
             try {
+                long nowPrune = System.currentTimeMillis() / 1000L;
+                if (nowPrune - lastPruneTs >= 21600L) {
+                    lastPruneTs = nowPrune;
+                    eng.pruneUnplayedOlderThan(db, 90L * 86400L);
+                }
                 if (pausedByUser) {
                     active = false; currentTrack = ""; currentStage = "Zatrzymano";
                     if (unsaved > 0) { eng.persist(); unsaved = 0; }
@@ -307,7 +313,8 @@ public class BackgroundWorker {
             tr.put("brightness", Math.round(bright * 1000f) / 1000f)
               .put("vocalness", Math.round(vocal * 1000f) / 1000f)
               .put("percussive", Math.round(perc * 1000f) / 1000f)
-              .put("dyn_var", Math.round(dynVar * 1000f) / 1000f);
+              .put("dyn_var", Math.round(dynVar * 1000f) / 1000f)
+              .put("added_ts", System.currentTimeMillis() / 1000L);
             JSONArray dspArr = new JSONArray();
             if (mfcc != null) for (float v : mfcc) dspArr.put(Math.round(v * 10000f) / 10000f);
             if (chroma != null) for (float v : chroma) dspArr.put(Math.round(v * 10000f) / 10000f);
@@ -318,6 +325,7 @@ public class BackgroundWorker {
         float[][] vecs = eng.synthesizeAcousticVectors(tr, bpm, cam, energy, loud, bright, vocal, perc, mfcc, chroma);
         currentStage = "Zapis wektorow...";
         int[] cl = eng.appendTrack(tr, vecs[0], vecs[1], vecs[2], vecs[3], bpm, cam, energy, loud, pop);
+        db.registerIndexedTrack(tr, tr.optLong("added_ts", System.currentTimeMillis() / 1000L));
         processedCount++; unsaved++; lastAdded = label;
         try {
             JSONObject res = new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("bpm", Math.round(bpm * 10.0) / 10.0).put("camelot", cam).put("energy_pct", Math.round(energy * 100f)).put("loudness_db", Math.round(loud * 10.0) / 10.0).put("popularity_pct", Math.round(pop * 100f)).put("mode", "Natywny DSP (MFCC + Chroma + Camelot)").put("cluster_num", cl[0]).put("cluster_pct", cl[1]).put("time_str", new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()));
