@@ -26,10 +26,23 @@ public class AudioAnalyzer {
         return s.replaceAll("\\s+", " ").trim();
     }
 
+    public static boolean isBadSfx(String artist, String title) {
+        String s = ((artist == null ? "" : artist) + " " + (title == null ? "" : title)).toLowerCase();
+        String[] bad = {"sound ideas", "sound effect", "sound effects", "hollywood edge", "soundbible", "foley", "alarm clock", "church bell", "air raid", "white noise", "ringtone", "karaoke", "nightcore", "8d audio", "asmr"};
+        for (String b : bad) if (s.contains(b)) return true;
+        return false;
+    }
+
     public static String[] findPreview(String artist, String title) {
         String ca = cleanQuery(artist), ct = cleanQuery(title);
         if (ct.isEmpty()) return null;
-        String fw = ca.isEmpty() ? "" : ca.toLowerCase().split("\\s+")[0];
+        String fw = "";
+        if (!ca.isEmpty()) {
+            for (String tk : ca.toLowerCase().split("\\s+")) {
+                if (tk.length() >= 3 && !tk.equals("the") && !tk.equals("and") && !tk.equals("feat") && !tk.equals("official")) { fw = tk; break; }
+            }
+            if (fw.isEmpty()) fw = ca.toLowerCase().split("\\s+")[0];
+        }
         try {
             for (String q : new String[]{"artist:\"" + ca + "\" track:\"" + ct + "\"", ca + " " + ct}) {
                 String body = httpGet("https://api.deezer.com/search?limit=3&q=" + URLEncoder.encode(q, "UTF-8"));
@@ -38,7 +51,7 @@ public class AudioAnalyzer {
                     if (data != null) for (int i = 0; i < data.length(); i++) {
                         JSONObject it = data.getJSONObject(i); String prev = it.optString("preview", "");
                         String an = it.optJSONObject("artist") != null ? it.getJSONObject("artist").optString("name", "").toLowerCase() : "";
-                        if (!prev.isEmpty() && (fw.isEmpty() || an.contains(fw))) return new String[]{prev, String.valueOf(Math.min(1.0, it.optDouble("rank", 300000) / 900000.0))};
+                        if (!prev.isEmpty() && !isBadSfx(an, it.optString("title", "")) && (fw.isEmpty() || an.contains(fw))) return new String[]{prev, String.valueOf(Math.min(1.0, it.optDouble("rank", 300000) / 900000.0))};
                     }
                 }
             }
@@ -49,7 +62,7 @@ public class AudioAnalyzer {
                 JSONArray res = new JSONObject(body).optJSONArray("results");
                 if (res != null) for (int i = 0; i < res.length(); i++) {
                     JSONObject it = res.getJSONObject(i); String prev = it.optString("previewUrl", "");
-                    if (!prev.isEmpty() && (fw.isEmpty() || it.optString("artistName", "").toLowerCase().contains(fw))) return new String[]{prev, "0.5"};
+                    if (!prev.isEmpty() && !isBadSfx(it.optString("artistName", ""), it.optString("trackName", "")) && (fw.isEmpty() || it.optString("artistName", "").toLowerCase().contains(fw))) return new String[]{prev, "0.5"};
                 }
             }
         } catch (Throwable ignored) {}

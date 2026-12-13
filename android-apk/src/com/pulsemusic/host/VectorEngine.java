@@ -109,6 +109,7 @@ public class VectorEngine {
                 dis.readFully(camBuf); camelot[i] = new String(camBuf, "US-ASCII").trim(); isSeed[i] = dis.readByte() != 0;
             }
             dis.close();
+            removeSfxEntries();
             buildTasteClusters();
             ready = n > 0;
             LogBus.add("SYS", "Zaladowano indeks w APK: " + n + " utw., " + clusters.size() + " klastrow");
@@ -116,6 +117,52 @@ public class VectorEngine {
         } catch (Throwable e) {
             LogBus.add("ERR", "Blad indeksu: " + e.getMessage()); ready = false; return false;
         }
+    }
+
+    private synchronized void removeSfxEntries() {
+        if (n <= 0 || metaList == null) return;
+        List<Integer> keep = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            JSONObject m = metaList.get(i);
+            if (!AudioAnalyzer.isBadSfx(m.optString("artist"), m.optString("title"))) keep.add(i);
+        }
+        int removed = n - keep.size();
+        if (removed <= 0) return;
+        int k = keep.size();
+        List<JSONObject> nm = new ArrayList<>(k);
+        Map<String, Integer> nid = new HashMap<>(k);
+        float[][] nMert = new float[k][];
+        float[][] nMel = mel != null ? new float[k][] : null;
+        float[][] nRhy = rhy != null ? new float[k][] : null;
+        float[][] nTim = tim != null ? new float[k][] : null;
+        float[][] nMul = mulan != null ? new float[k][] : null;
+        float[] nBpm = new float[k], nEng = new float[k], nLoud = new float[k], nPop = new float[k];
+        String[] nCam = new String[k], nGen = new String[k], nLng = new String[k];
+        float[] nBr = new float[k], nVo = new float[k], nPe = new float[k], nDy = new float[k];
+        float[][] nDsp = new float[k][];
+        boolean[] nSeed = new boolean[k];
+        for (int j = 0; j < k; j++) {
+            int ix = keep.get(j);
+            JSONObject mo = metaList.get(ix);
+            nm.add(mo); nid.put(mo.optString("id"), j);
+            nMert[j] = mert[ix];
+            if (nMel != null) nMel[j] = mel[ix];
+            if (nRhy != null) nRhy[j] = rhy[ix];
+            if (nTim != null) nTim[j] = tim[ix];
+            if (nMul != null) nMul[j] = mulan[ix];
+            nBpm[j] = bpm[ix]; nEng[j] = energy[ix]; nLoud[j] = loudness[ix]; nPop[j] = popularity[ix];
+            nCam[j] = camelot[ix]; nGen[j] = genres[ix]; nLng[j] = lang[ix];
+            nBr[j] = brightness[ix]; nVo[j] = vocalness[ix]; nPe[j] = percussive[ix];
+            nDy[j] = dynVar != null ? dynVar[ix] : -1f;
+            nDsp[j] = dspVec != null ? dspVec[ix] : null;
+            nSeed[j] = isSeed[ix];
+        }
+        metaList = nm; idToIdx = nid; mert = nMert; mel = nMel; rhy = nRhy; tim = nTim; mulan = nMul;
+        bpm = nBpm; energy = nEng; loudness = nLoud; popularity = nPop; camelot = nCam; genres = nGen; lang = nLng;
+        brightness = nBr; vocalness = nVo; percussive = nPe; dynVar = nDy; dspVec = nDsp; isSeed = nSeed;
+        n = k; ready = n > 0;
+        persist();
+        LogBus.add("SYS", "Usunieto " + removed + " efektow SFX z indeksu");
     }
 
     public synchronized void buildTasteClusters() {
