@@ -552,9 +552,10 @@ const AnalysisSheetHost = memo(function AnalysisSheetHost({ lang }: { lang: stri
         </GlassButton>
         <div className="flex items-center gap-2">
           <span className="text-[16px] font-extrabold tracking-tight">{isEn ? 'AI Analysis' : 'Analiza AI'}</span>
-          <GlassBadge dotColor={badgeColor} speed={0.45} className="!w-24 !bg-zinc-900/80 border border-white/15">
-            {badgeLabel}
-          </GlassBadge>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-zinc-900/80 border border-white/15 text-[11px] font-bold text-white">
+            <span className="w-2 h-2 rounded-full" style={{ backgroundColor: badgeColor }} />
+            <span>{badgeLabel}</span>
+          </span>
         </div>
         <GlassButton
           aria-label={isEn ? 'Refresh' : 'Odśwież'}
@@ -890,10 +891,10 @@ const AnalysisSheetHost = memo(function AnalysisSheetHost({ lang }: { lang: stri
                     </div>
                   </div>
                   <div className="flex flex-wrap gap-1.5 text-[10.5px] font-bold">
-                    <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200">{r.bpm} BPM</span>
+                    <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200">{Number(r.bpm || 0).toFixed(1)} BPM</span>
                     <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200">{r.camelot}</span>
                     <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{isEn ? 'Energy' : 'Energia'} {r.energy_pct}%</span>
-                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{r.loudness_db} dB</span>
+                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{Number(r.loudness_db || 0).toFixed(1)} dB</span>
                   </div>
                 </div>
               ))}

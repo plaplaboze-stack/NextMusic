@@ -29,6 +29,7 @@ public class BackgroundWorker {
         this.ctx = ctx.getApplicationContext(); this.eng = eng; this.db = db;
         this.cfgFile = new File(ctx.getFilesDir(), "worker_config.json");
         loadConfig();
+        try { db.getWritableDatabase().delete("worker_pending", "lower(payload_json) LIKE '%sound ideas%' OR lower(payload_json) LIKE '%sound effects%'", null); } catch (Throwable ignored) {}
         for (JSONObject saved : db.loadPendingQueue()) enqueue(saved);
         Thread t = new Thread(this::loop, "PulseWorker"); t.setDaemon(true); t.start();
     }
@@ -97,7 +98,7 @@ public class BackgroundWorker {
 
     public void enqueue(JSONObject tr) {
         String vid = tr.optString("id", tr.optString("video_id", ""));
-        if (vid.isEmpty() || !seenIds.add(vid)) return;
+        if (vid.isEmpty() || AudioAnalyzer.isBadSfx(tr.optString("artist"), tr.optString("title")) || !seenIds.add(vid)) return;
         if (q.offer(tr)) {
             db.queueDb("add", vid, tr);
             synchronized (pendingSnap) {
@@ -172,9 +173,16 @@ public class BackgroundWorker {
 
         if (eng.ready && eng.n > 0) {
             synchronized (eng) {
+                List<JSONObject> realSeeds = new ArrayList<>();
+                for (int i = 0; i < eng.n; i++) {
+                    JSONObject mo = eng.metaList.get(i);
+                    if (eng.isSeed[i] && !AudioAnalyzer.isBadSfx(mo.optString("artist"), mo.optString("title"))) realSeeds.add(mo);
+                }
+                List<JSONObject> srcList = !realSeeds.isEmpty() ? realSeeds : eng.metaList;
                 Random rnd = new Random();
-                for (int k = 0; k < Math.min(10, eng.n); k++) {
-                    poolSeeds.add(eng.metaList.get(rnd.nextInt(eng.n)));
+                for (int k = 0; k < Math.min(10, srcList.size()); k++) {
+                    JSONObject pick = srcList.get(rnd.nextInt(srcList.size()));
+                    if (!AudioAnalyzer.isBadSfx(pick.optString("artist"), pick.optString("title"))) poolSeeds.add(pick);
                 }
             }
         }
@@ -193,7 +201,7 @@ public class BackgroundWorker {
             Collections.shuffle(wp);
             for (JSONObject item : wp) {
                 String vid = item.optString("id"), art = item.optString("artist", "Nieznany").toLowerCase();
-                if (vid.isEmpty() || eng.idToIdx.containsKey(vid) || seenIds.contains(vid) || banned.contains(art)) continue;
+                if (vid.isEmpty() || eng.idToIdx.containsKey(vid) || seenIds.contains(vid) || banned.contains(art) || AudioAnalyzer.isBadSfx(art, item.optString("title"))) continue;
                 try {
                     String t = sd.optString("title", "");
                     item.put("_parent_id", svid).put("_source_tag", "z: " + t.substring(0, Math.min(14, t.length())));
@@ -217,7 +225,7 @@ public class BackgroundWorker {
                             JSONObject item = songs.optJSONObject(j);
                             if (item == null) continue;
                             String vid = item.optString("id");
-                            if (vid.isEmpty() || eng.idToIdx.containsKey(vid) || seenIds.contains(vid)) continue;
+                            if (vid.isEmpty() || eng.idToIdx.containsKey(vid) || seenIds.contains(vid) || AudioAnalyzer.isBadSfx(item.optString("artist"), item.optString("title"))) continue;
                             item.put("_source_tag", "art: " + artName.substring(0, Math.min(12, artName.length())));
                             enqueue(item);
                             added++;
@@ -312,7 +320,7 @@ public class BackgroundWorker {
         int[] cl = eng.appendTrack(tr, vecs[0], vecs[1], vecs[2], vecs[3], bpm, cam, energy, loud, pop);
         processedCount++; unsaved++; lastAdded = label;
         try {
-            JSONObject res = new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("bpm", Math.round(bpm * 10f) / 10f).put("camelot", cam).put("energy_pct", Math.round(energy * 100f)).put("loudness_db", Math.round(loud * 10f) / 10f).put("popularity_pct", Math.round(pop * 100f)).put("mode", "Natywny DSP (MFCC + Chroma + Camelot)").put("cluster_num", cl[0]).put("cluster_pct", cl[1]).put("time_str", new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()));
+            JSONObject res = new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("bpm", Math.round(bpm * 10.0) / 10.0).put("camelot", cam).put("energy_pct", Math.round(energy * 100f)).put("loudness_db", Math.round(loud * 10.0) / 10.0).put("popularity_pct", Math.round(pop * 100f)).put("mode", "Natywny DSP (MFCC + Chroma + Camelot)").put("cluster_num", cl[0]).put("cluster_pct", cl[1]).put("time_str", new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()));
             synchronized (recentResults) { recentResults.addFirst(res); while (recentResults.size() > 60) recentResults.removeLast(); }
         } catch (Throwable ignored) {}
         LogBus.add("WORKER", "Dodano (DSP): " + label + " [" + Math.round(bpm) + " BPM, " + cam + "]");
