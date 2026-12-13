@@ -392,15 +392,15 @@ public class VectorEngine {
         boolean isEn = "en".equalsIgnoreCase(payload.optString("lang", "pl"));
 
         int curHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
-        int bIdx = hourBucketIdx(curHour);
         String bName = hourBucketName(curHour);
         long now = System.currentTimeMillis() / 1000L;
 
         Map<String, long[]> cacheMap = db.getTracksCacheMap();
         List<AppDatabase.PlaySignal> playSignals = db.getPlayAggregatedSignals(80);
-        List<String[]> timeEvents = db.getTimeEvents(bIdx);
+        List<String[]> timeEvents = db.getCircularTimeEvents(curHour);
         Map<String, Map<String, Float>> markov = db.getMarkovTransitions();
         Set<String> relatedArtists = db.getRelatedArtists(recentArtists);
+        Map<String, Float> coplayArtists = db.getCoplayArtists(recentArtists);
         Map<String, String> crowdTagsMap = db.getTrackCrowdTagsMap();
         List<String> crowdSeeds = new ArrayList<>();
         if (!currId.isEmpty() && !currId.equals(rejectedId)) crowdSeeds.add(currId);
@@ -408,7 +408,6 @@ public class VectorEngine {
         Map<String, Float> crowdScores = db.getCrowdScoresForSeeds(crowdSeeds);
         int recentPlaysCnt = db.getRecentPlaysCount();
 
-        // 1. Intencja promptu i nastroju + prawdziwe deskryptory audio
         float bpmMult = 1.0f, engDelta = 0.0f;
         float wMert = 0.45f, wTim = 0.20f, wRhy = 0.15f, wMel = 0.10f, wMulan = 0.10f;
         boolean explicitSubWeights = false;
@@ -422,9 +421,9 @@ public class VectorEngine {
 
         float[] metaBonus = new float[n], qPrompt = null;
         if (!promptText.isEmpty()) {
-            if (promptText.contains("szyb") || promptText.contains("fast") || promptText.contains("workout") || promptText.contains("club")) bpmMult = 1.14f;
+            if (promptText.contains("szyb") || promptText.contains("fast") || promptText.contains("workout") || promptText.contains("club") || promptText.contains("imprez") || promptText.contains("party")) bpmMult = 1.14f;
             else if (promptText.contains("woln") || promptText.contains("spokoj") || promptText.contains("chill") || promptText.contains("sen") || promptText.contains("slow") || promptText.contains("calm") || promptText.contains("sleep")) bpmMult = 0.86f;
-            if (promptText.contains("mocn") || promptText.contains("energi") || promptText.contains("bas") || promptText.contains("hard") || promptText.contains("energy") || promptText.contains("bass") || promptText.contains("loud")) engDelta += 0.24f;
+            if (promptText.contains("mocn") || promptText.contains("energi") || promptText.contains("bas") || promptText.contains("hard") || promptText.contains("energy") || promptText.contains("bass") || promptText.contains("loud") || promptText.contains("imprez") || promptText.contains("party")) engDelta += 0.24f;
             if (promptText.contains("spokoj") || promptText.contains("cich") || promptText.contains("chill") || promptText.contains("relaks") || promptText.contains("ambient") || promptText.contains("soft") || promptText.contains("calm") || promptText.contains("sleep")) engDelta -= 0.26f;
 
             boolean wantInst = promptText.contains("bez wokal") || promptText.contains("instrumental") || promptText.contains("no vocal");
@@ -449,7 +448,7 @@ public class VectorEngine {
                 if (wantPunch && percussive[i] >= 0f) metaBonus[i] += (percussive[i] - 0.42f) * 0.22f;
             }
 
-            String[] toks = promptText.split("\\s+"); List<Integer> matched = new ArrayList<>();
+            String[] toks = promptText.split("\s+"); List<Integer> matched = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 JSONObject m = metaList.get(i);
                 String hay = (m.optString("title") + " " + m.optString("artist") + " " + genres[i] + " " + crowdTagsMap.getOrDefault(m.optString("id"), "") + " " + m.optString("year")).toLowerCase();
@@ -459,7 +458,7 @@ public class VectorEngine {
             if (!matched.isEmpty()) { qPrompt = new float[dMert]; for (int ix : matched) for (int d = 0; d < dMert; d++) qPrompt[d] += mert[ix][d]; normVec(qPrompt); }
         }
         if (!moodRegex.isEmpty()) {
-            String[] mToks = moodRegex.split("\\|");
+            String[] mToks = moodRegex.split("\|");
             List<Integer> mMatched = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 JSONObject m = metaList.get(i);
@@ -474,13 +473,15 @@ public class VectorEngine {
             }
         }
 
-        // 2. Wektor Sesji (qSession), Gust Stały (qLong) oraz Skip Negatives
-        float[] qSession = new float[dMert], qLong = new float[dMert];
+        float[] qSession = new float[dMert], qLong = new float[dMert], qDsp = new float[25];
+        boolean hasDspQuery = false;
         float[] qMel = mel != null ? new float[dMel] : null, qRhy = rhy != null ? new float[dRhy] : null, qTim = tim != null ? new float[dTim] : null, qMu = mulan != null ? new float[dMulan] : null;
         List<Integer> sessionPosIdxs = new ArrayList<>();
+        List<Float> sessionPosWeights = new ArrayList<>();
         List<Integer> negIdxs = new ArrayList<>();
         List<Float> negWeights = new ArrayList<>();
         Set<String> sessionSkipExclude = new HashSet<>();
+        float sessionEngSum = 0f; int sessionEngCnt = 0;
 
         Integer currIdx = idToIdx.get(currId);
         boolean currIsRejected = !currId.isEmpty() && currId.equals(rejectedId)
@@ -493,15 +494,19 @@ public class VectorEngine {
             if (qRhy != null) for (int d = 0; d < dRhy; d++) qRhy[d] += cw0 * rhy[currIdx][d];
             if (qTim != null) for (int d = 0; d < dTim; d++) qTim[d] += cw0 * tim[currIdx][d];
             if (qMu != null) for (int d = 0; d < dMulan; d++) qMu[d] += cw0 * mulan[currIdx][d];
-            sessionPosIdxs.add(currIdx);
+            if (dspVec != null && dspVec[currIdx] != null) {
+                for (int d = 0; d < 25; d++) qDsp[d] += cw0 * dspVec[currIdx][d];
+                hasDspQuery = true;
+            }
+            sessionPosIdxs.add(currIdx); sessionPosWeights.add(cw0);
+            sessionEngSum += energy[currIdx]; sessionEngCnt++;
         }
 
         if (!rejectedId.isEmpty()) {
             Integer rjIdx = idToIdx.get(rejectedId);
             if (rjIdx != null) {
                 float rw = "skip_mood".equals(skipTrigger) ? 1.15f : ("skip_dislike".equals(skipTrigger) ? 1.25f : 0.90f);
-                negIdxs.add(rjIdx);
-                negWeights.add(rw);
+                negIdxs.add(rjIdx); negWeights.add(rw);
             }
             sessionSkipExclude.add(rejectedId);
         }
@@ -517,8 +522,7 @@ public class VectorEngine {
 
             if (ps.weight < 0 && ageSec <= 2700L && negIdxs.size() < 6 && !ps.videoId.equals(rejectedId)) {
                 float nw = (float) Math.abs(ps.weight) * (float) Math.exp(-(ageSec / 60.0) / 25.0);
-                negIdxs.add(ix);
-                negWeights.add(nw);
+                negIdxs.add(ix); negWeights.add(nw);
             } else if (ps.weight > 0.12) {
                 float lw = (float) ps.weight * (ps.isExplicit ? 1.25f : 0.85f);
                 for (int d = 0; d < dMert; d++) qLong[d] += lw * mert[ix][d];
@@ -529,20 +533,55 @@ public class VectorEngine {
                     if (qRhy != null) for (int d = 0; d < dRhy; d++) qRhy[d] += sw * rhy[ix][d];
                     if (qTim != null) for (int d = 0; d < dTim; d++) qTim[d] += sw * tim[ix][d];
                     if (qMu != null) for (int d = 0; d < dMulan; d++) qMu[d] += sw * mulan[ix][d];
-                    if (sessionPosIdxs.size() < 4) sessionPosIdxs.add(ix);
+                    if (dspVec != null && dspVec[ix] != null) {
+                        for (int d = 0; d < 25; d++) qDsp[d] += sw * dspVec[ix][d];
+                        hasDspQuery = true;
+                    }
+                    if (sessionPosIdxs.size() < 6) {
+                        sessionPosIdxs.add(ix); sessionPosWeights.add(sw);
+                        sessionEngSum += energy[ix]; sessionEngCnt++;
+                    }
                     posSessCnt++;
                 }
             }
         }
+        if (hasDspQuery) normVec(qDsp);
 
-        // Kontekst pory dnia
+        List<float[]> sessionAnchors = new ArrayList<>();
+        for (int a = 0; a < sessionPosIdxs.size(); a++) {
+            float[] v = mert[sessionPosIdxs.get(a)];
+            float w = sessionPosWeights.get(a);
+            int bestA = -1; float bestSim = 0.72f;
+            for (int k = 0; k < sessionAnchors.size(); k++) {
+                float sim = dot(v, normRet(sessionAnchors.get(k)));
+                if (sim > bestSim) { bestSim = sim; bestA = k; }
+            }
+            if (bestA >= 0) {
+                float[] acc = sessionAnchors.get(bestA);
+                for (int d = 0; d < dMert; d++) acc[d] += w * v[d];
+            } else if (sessionAnchors.size() < 3) {
+                float[] acc = new float[dMert];
+                for (int d = 0; d < dMert; d++) acc[d] = w * v[d];
+                sessionAnchors.add(acc);
+            }
+        }
+        for (float[] anc : sessionAnchors) normVec(anc);
+
+        float avgSessEng = sessionEngCnt > 0 ? (sessionEngSum / sessionEngCnt) : 0f;
+        boolean partyOverride = "energia".equals(mood) || "workout".equals(mood) || "synthwave".equals(mood)
+                || bpmMult > 1.05f || engDelta > 0.10f || energySlider >= 72
+                || (currIdx != null && (energy[currIdx] >= 0.65f || bpm[currIdx] >= 118f))
+                || (sessionEngCnt >= 1 && avgSessEng >= 0.64f);
+
         float[] qTime = new float[dMert]; float timeEngSum = 0; int timeEngCnt = 0;
-        for (String[] te : timeEvents) {
-            Integer ix = idToIdx.get(te[0]);
-            if (ix != null) {
-                float tw = Math.max(-1.0f, Math.min(2.0f, Float.parseFloat(te[1])));
-                for (int d = 0; d < dMert; d++) qTime[d] += tw * mert[ix][d];
-                if (tw > 0) { timeEngSum += energy[ix]; timeEngCnt++; }
+        if (!partyOverride) {
+            for (String[] te : timeEvents) {
+                Integer ix = idToIdx.get(te[0]);
+                if (ix != null) {
+                    float tw = Math.max(-1.0f, Math.min(2.0f, Float.parseFloat(te[1])));
+                    for (int d = 0; d < dMert; d++) qTime[d] += tw * mert[ix][d];
+                    if (tw > 0) { timeEngSum += energy[ix]; timeEngCnt++; }
+                }
             }
         }
 
@@ -560,21 +599,38 @@ public class VectorEngine {
             for (int j = 0; j < clusters.size(); j++) { float sc = dot(clusters.get(j), qMert); if (sc > bs) { bs = sc; currClusterIdx = j; } }
             for (int d = 0; d < dMert; d++) qMert[d] = 0.84f * qMert[d] + 0.16f * clusters.get(currClusterIdx)[d];
             if (Math.sqrt(lNorm) > 1e-5) { normVec(qLong); for (int d = 0; d < dMert; d++) qMert[d] = 0.85f * qMert[d] + 0.15f * qLong[d]; }
-            if (Math.sqrt(qtNorm) > 1e-5) { normVec(qTime); for (int d = 0; d < dMert; d++) qMert[d] = 0.88f * qMert[d] + 0.12f * qTime[d]; }
+            if (Math.sqrt(qtNorm) > 1e-5 && !partyOverride) { normVec(qTime); for (int d = 0; d < dMert; d++) qMert[d] = 0.90f * qMert[d] + 0.10f * qTime[d]; }
         } else if (Math.sqrt(lNorm) > 1e-5) {
             normVec(qLong);
             System.arraycopy(qLong, 0, qMert, 0, dMert);
             float bs = -999f;
             for (int j = 0; j < clusters.size(); j++) { float sc = dot(clusters.get(j), qMert); if (sc > bs) { bs = sc; currClusterIdx = j; } }
-        } else if (Math.sqrt(qtNorm) > 1e-5) {
+        } else if (Math.sqrt(qtNorm) > 1e-5 && !partyOverride) {
             normVec(qTime);
             System.arraycopy(qTime, 0, qMert, 0, dMert);
         } else {
-            currClusterIdx = new Random().nextInt(clusters.size());
-            qMert = clusters.get(currClusterIdx).clone();
+            currClusterIdx = clusters.isEmpty() ? 0 : new Random().nextInt(clusters.size());
+            qMert = clusters.isEmpty() ? new float[dMert] : clusters.get(currClusterIdx).clone();
         }
 
-        // Wyuczone wagi per klaster (Contextual Bandit z SQLite) + Auto-Attention spójności sesji
+        boolean fatiguePivot = false;
+        if (promptText.isEmpty() && mood.isEmpty() && clusters.size() >= 2) {
+            int recentEval = 0, recentMidOrEarlySkip = 0, rGood = 0, rCnt = 0, eGood = 0, eCnt = 0;
+            for (AppDatabase.PlaySignal ps : playSignals) {
+                if (now - ps.ts > 3600L) break;
+                if ("manual_play".equals(ps.outcome) || "play_start".equals(ps.outcome)) continue;
+                boolean isSkip = "skip_mid".equals(ps.outcome) || "skip_early".equals(ps.outcome);
+                boolean isGood = "complete".equals(ps.outcome) || "skip_late".equals(ps.outcome) || "seek_back".equals(ps.outcome);
+                if (recentEval < 3) { if (isSkip) recentMidOrEarlySkip++; if (isGood) rGood++; rCnt++; }
+                else if (recentEval < 6) { if (isGood) eGood++; eCnt++; }
+                else break;
+                recentEval++;
+            }
+            float rRate = rCnt > 0 ? (float) rGood / rCnt : 1f;
+            float eRate = eCnt > 0 ? (float) eGood / eCnt : rRate;
+            if (recentMidOrEarlySkip >= 2 || (eCnt >= 2 && (eRate - rRate) >= 0.45f)) fatiguePivot = true;
+        }
+
         float[] cw = db.getClusterWeights(currClusterIdx);
         wMert = cw[0];
         float djWeight = (bpmMatch / 100f) * cw[4];
@@ -593,42 +649,29 @@ public class VectorEngine {
                 wTim = 0.55f * cw[1] + 0.45f * (eTim * (targetSum / sumSub));
                 wRhy = 0.55f * cw[2] + 0.45f * (eRhy * (targetSum / sumSub));
                 wMel = 0.55f * cw[3] + 0.45f * (eMel * (targetSum / sumSub));
-            } else {
-                wTim = cw[1]; wRhy = cw[2]; wMel = cw[3];
-            }
+            } else { wTim = cw[1]; wRhy = cw[2]; wMel = cw[3]; }
         }
 
-        // 3. Trajektoria sesji (trend energii i BPM z ostatnich pozytywnych odsłuchów)
         float trajEngShift = 0f, trajBpmMult = 1.0f;
         if (sessionPosIdxs.size() >= 2 && promptText.isEmpty() && mood.isEmpty()) {
             int oldest = sessionPosIdxs.get(sessionPosIdxs.size() - 1);
             int newest = sessionPosIdxs.get(0);
             int steps = sessionPosIdxs.size() - 1;
-            float dEng = (energy[newest] - energy[oldest]) / steps;
-            float dBpm = (bpm[newest] - bpm[oldest]) / (Math.max(50f, bpm[oldest]) * steps);
-            trajEngShift = Math.max(-0.12f, Math.min(0.12f, dEng * 0.55f));
-            trajBpmMult = 1.0f + Math.max(-0.10f, Math.min(0.10f, dBpm * 0.55f));
+            trajEngShift = Math.max(-0.12f, Math.min(0.12f, ((energy[newest] - energy[oldest]) / steps) * 0.55f));
+            trajBpmMult = 1.0f + Math.max(-0.10f, Math.min(0.10f, ((bpm[newest] - bpm[oldest]) / (Math.max(50f, bpm[oldest]) * steps)) * 0.55f));
         }
 
-        // 4. Diagnoza przyczyny skipu (atrybucja wymiaru: S vs P)
         float skipEngShift = 0f, skipVocalBias = 0f;
         int refPIdx = !sessionPosIdxs.isEmpty() ? sessionPosIdxs.get(0) : -1;
         if (!negIdxs.isEmpty() && refPIdx >= 0) {
             int sIdx = negIdxs.get(0);
             if (energy[sIdx] - energy[refPIdx] > 0.15f) skipEngShift = -0.11f;
             else if (energy[refPIdx] - energy[sIdx] > 0.15f) skipEngShift = 0.09f;
-            if (bpmScore(bpm[refPIdx], bpm[sIdx]) < 0.55f || camelotScore(camelot[refPIdx], camelot[sIdx]) < 0.50f) {
-                djWeight = Math.min(0.42f, djWeight * 1.30f);
-            }
-            if (tim != null && rhy != null && dot(rhy[refPIdx], rhy[sIdx]) > 0.72f && dot(tim[refPIdx], tim[sIdx]) < 0.65f) {
-                wTim *= 1.30f;
-            }
-            if (vocalness[sIdx] >= 0f && vocalness[refPIdx] >= 0f && vocalness[sIdx] - vocalness[refPIdx] > 0.22f) {
-                skipVocalBias = 0.14f;
-            }
+            if (bpmScore(bpm[refPIdx], bpm[sIdx]) < 0.55f || camelotScore(camelot[refPIdx], camelot[sIdx]) < 0.50f) djWeight = Math.min(0.42f, djWeight * 1.30f);
+            if (tim != null && rhy != null && dot(rhy[refPIdx], rhy[sIdx]) > 0.72f && dot(tim[refPIdx], tim[sIdx]) < 0.65f) wTim *= 1.30f;
+            if (vocalness[sIdx] >= 0f && vocalness[refPIdx] >= 0f && vocalness[sIdx] - vocalness[refPIdx] > 0.22f) skipVocalBias = 0.14f;
         }
 
-        // 5. Spójność językowa sesji (np. ciąg polskich lub azjatyckich utworów)
         String dominantLang = "";
         if (sessionPosIdxs.size() >= 2 && promptText.isEmpty()) {
             Map<String, Integer> lCnt = new HashMap<>();
@@ -649,7 +692,6 @@ public class VectorEngine {
         }
         normVec(qMert);
 
-        // 6. Rzutowanie ortogonalne (Gram-Schmidt) dla skipów
         if (!negIdxs.isEmpty()) {
             float[] qAnchor = qMert.clone();
             for (int k = 0; k < negIdxs.size(); k++) {
@@ -658,10 +700,7 @@ public class VectorEngine {
                 float proj = Math.max(0f, dot(vNeg, qAnchor));
                 float[] vDiff = new float[dMert];
                 double dn = 0;
-                for (int d = 0; d < dMert; d++) {
-                    vDiff[d] = vNeg[d] - proj * qAnchor[d];
-                    dn += vDiff[d] * vDiff[d];
-                }
+                for (int d = 0; d < dMert; d++) { vDiff[d] = vNeg[d] - proj * qAnchor[d]; dn += vDiff[d] * vDiff[d]; }
                 if (dn > 1e-6) {
                     float inv = (float) (1.0 / Math.sqrt(dn));
                     for (int d = 0; d < dMert; d++) qMert[d] -= (0.24f * nw) * (vDiff[d] * inv);
@@ -676,7 +715,8 @@ public class VectorEngine {
         if (qMu != null) normVec(qMu);
 
         float baseEng = (energySlider / 100f) + engDelta + trajEngShift + skipEngShift;
-        if (timeEngCnt > 0 && promptText.isEmpty()) baseEng = 0.85f * baseEng + 0.15f * (timeEngSum / timeEngCnt);
+        if (partyOverride && sessionEngCnt > 0) baseEng = Math.max(baseEng, 0.75f * avgSessEng + 0.25f * (energySlider / 100f));
+        else if (timeEngCnt > 0 && promptText.isEmpty() && !partyOverride) baseEng = 0.85f * baseEng + 0.15f * (timeEngSum / timeEngCnt);
         if (moodEngTarget >= 0f) baseEng = moodEngTarget;
         baseEng = Math.max(0.05f, Math.min(0.98f, baseEng));
 
@@ -691,6 +731,11 @@ public class VectorEngine {
             if (cr != null && cr[3] > now) { fit[i] = -999f; continue; }
 
             float sm = dot(mert[i], qMert);
+            if (sessionAnchors.size() >= 2 && promptText.isEmpty()) {
+                float smMax = -1f;
+                for (float[] anc : sessionAnchors) smMax = Math.max(smMax, dot(mert[i], anc));
+                sm = 0.45f * sm + 0.55f * smMax;
+            }
             float st = (qTim != null && sNorm > 1e-5) ? dot(tim[i], qTim) : sm;
             float sr = (qRhy != null && sNorm > 1e-5) ? dot(rhy[i], qRhy) : sm;
             float sl = (qMel != null && sNorm > 1e-5) ? dot(mel[i], qMel) : sm;
@@ -701,6 +746,8 @@ public class VectorEngine {
             if (qRhy != null && sNorm > 1e-5) { as += wRhy * sr; uw += wRhy; }
             if (qMel != null && sNorm > 1e-5) { as += wMel * sl; uw += wMel; }
             if (qMu != null && sNorm > 1e-5) { as += wMulan * dot(mulan[i], qMu); uw += wMulan; }
+
+            float dspBonus = (hasDspQuery && dspVec != null && dspVec[i] != null) ? (0.10f * dot(dspVec[i], qDsp)) : 0f;
 
             float repPenalty = 0f;
             for (int k = 0; k < negIdxs.size(); k++) {
@@ -717,6 +764,8 @@ public class VectorEngine {
             float sceneBonus = 0f;
             String artLow = metaList.get(i).optString("artist", "").toLowerCase().trim();
             if (!artLow.isEmpty() && relatedArtists.contains(artLow)) sceneBonus += 0.08f;
+            Float cpSc = !artLow.isEmpty() ? coplayArtists.get(artLow) : null;
+            if (cpSc != null && cpSc > 0f) sceneBonus += 0.09f * cpSc;
             Float crSc = crowdScores.get(vid);
             if (crSc != null && crSc > 0f) {
                 float crowdW = dNorm <= 0.65f ? 0.14f : (0.14f * Math.max(0.20f, 1.0f - (dNorm - 0.65f) * 2.2f));
@@ -727,7 +776,7 @@ public class VectorEngine {
                 else if (!"en".equals(lang[i])) sceneBonus -= 0.12f;
             }
 
-            audioSim[i] = (as / uw) + metaBonus[i] + sceneBonus - repPenalty;
+            audioSim[i] = (as / uw) + dspBonus + metaBonus[i] + sceneBonus - repPenalty;
 
             float pop = popularity[i];
             long pCnt = cr != null ? cr[0] : 0;
@@ -759,7 +808,6 @@ public class VectorEngine {
             allowed[i] = fit[i] > -500f;
         }
 
-        // 7. Pula kandydatów + Beam Search (B=4) z Sandwichingiem i przejściem prev -> cand
         float[] altCluster = clusters.size() >= 2 ? clusters.get((currClusterIdx + 1) % clusters.size()) : null;
         Integer[] order = new Integer[n];
         for (int i = 0; i < n; i++) order[i] = i;
@@ -793,8 +841,10 @@ public class VectorEngine {
         float[] waveStd = {-0.04f, 0.00f, 0.11f, 0.08f, 0.02f, -0.09f};
         float[] waveNight = {-0.03f, -0.05f, -0.02f, -0.06f, -0.08f, -0.04f};
         float[] waveWork = {0.02f, 0.06f, 0.10f, 0.12f, 0.07f, 0.01f};
-        boolean isCalm = "relaks".equals(mood) || "focus".equals(mood) || "noc".equals(bName) || promptText.contains("sen") || promptText.contains("chill") || promptText.contains("relaks");
-        boolean isWork = "workout".equals(mood) || "energia".equals(mood) || promptText.contains("workout") || promptText.contains("szyb");
+        boolean isCalm = "relaks".equals(mood) || "focus".equals(mood)
+                || ("noc".equals(bName) && !partyOverride && energySlider < 60)
+                || promptText.contains("sen") || promptText.contains("chill") || promptText.contains("relaks");
+        boolean isWork = partyOverride || "workout".equals(mood) || "energia".equals(mood) || promptText.contains("workout") || promptText.contains("szyb") || promptText.contains("imprez") || promptText.contains("party");
         float[] activeWave = isWork ? waveWork : (isCalm ? waveNight : waveStd);
 
         Integer startPrev = (!transFromId.isEmpty() && !transFromId.equals(rejectedId)) ? idToIdx.get(transFromId) : null;
@@ -810,7 +860,8 @@ public class VectorEngine {
         for (int step = 0; step < limit; step++) {
             int wavePos = (recentPlaysCnt + step) % 6;
             float stepEng = Math.max(0.05f, Math.min(0.98f, baseEng + activeWave[wavePos]));
-            boolean isBridge = (wavePos == 5 && altCluster != null && promptText.isEmpty() && mood.isEmpty());
+            boolean isBridge = (wavePos == 5 && altCluster != null && promptText.isEmpty() && mood.isEmpty())
+                    || (fatiguePivot && step <= 1 && altCluster != null);
 
             List<BeamState> nextBeams = new ArrayList<>();
             for (BeamState b : beams) {
@@ -818,7 +869,7 @@ public class VectorEngine {
                     if (b.path.contains(idx)) continue;
 
                     float anchor = fit[idx];
-                    if (isBridge) anchor = 0.62f * anchor + 0.38f * dot(mert[idx], altCluster);
+                    if (isBridge) anchor = 0.58f * anchor + 0.42f * dot(mert[idx], altCluster);
 
                     float transSc = 0f;
                     if (b.prevIdx >= 0) {
@@ -828,7 +879,8 @@ public class VectorEngine {
                         float djTrans = 0.55f * cam + 0.45f * bpmS;
                         float timCont = tim != null ? dot(tim[b.prevIdx], tim[idx]) : dot(mert[b.prevIdx], mert[idx]);
                         float rhyCont = rhy != null ? dot(rhy[b.prevIdx], rhy[idx]) : dot(mert[b.prevIdx], mert[idx]);
-                        transSc = djWeight * djTrans + 0.14f * (0.60f * timCont + 0.40f * rhyCont);
+                        float dynCont = (dynVar != null && dynVar[b.prevIdx] >= 0f && dynVar[idx] >= 0f) ? (1f - Math.abs(dynVar[b.prevIdx] - dynVar[idx])) * 0.05f : 0f;
+                        transSc = djWeight * djTrans + 0.14f * (0.60f * timCont + 0.40f * rhyCont) + dynCont;
 
                         String pVid = metaList.get(b.prevIdx).optString("id");
                         String cVid = metaList.get(idx).optString("id");
@@ -840,7 +892,6 @@ public class VectorEngine {
 
                     float engSc = 1f - Math.min(1f, Math.abs(energy[idx] - stepEng) * 1.45f);
 
-                    // Sandwiching (przeplatanie odkryć i pewniaków przy wysokiej niszy)
                     float sandwichSc = 0f;
                     if (dNorm > 0.55f) {
                         if (b.prevWasNovel && !isNovelTrack[idx]) sandwichSc = 0.08f;
@@ -892,7 +943,8 @@ public class VectorEngine {
             JSONObject m = metaList.get(bestI);
             int wavePos = (recentPlaysCnt + step) % 6;
             float stepEng = Math.max(0.05f, Math.min(0.98f, baseEng + activeWave[wavePos]));
-            boolean isBridge = (wavePos == 5 && altCluster != null && promptText.isEmpty() && mood.isEmpty());
+            boolean isBridge = (wavePos == 5 && altCluster != null && promptText.isEmpty() && mood.isEmpty())
+                    || (fatiguePivot && step <= 1 && altCluster != null);
 
             String bpmTxt = Math.round(bpm[bestI]) + " BPM · " + camelot[bestI];
             int simPct = Math.max(50, Math.min(99, Math.round(audioSim[bestI] * 100f)));
@@ -902,7 +954,8 @@ public class VectorEngine {
 
             String bLabel = !isEn ? bName : ("rano".equals(bName) ? "morning" : ("dzien".equals(bName) ? "day" : ("wieczor".equals(bName) ? "evening" : "night")));
             String reason;
-            if (isBridge && camPrev >= 0.80f) reason = (isEn ? "Harmonic bridge · " : "Most harmoniczny · ") + bpmTxt + " · " + bLabel;
+            if (fatiguePivot && step <= 1) reason = (isEn ? "Fresh pivot · " : "Płynna zmiana klimatu · ") + bpmTxt + " · " + simPct + "%";
+            else if (isBridge && camPrev >= 0.80f) reason = (isEn ? "Harmonic bridge · " : "Most harmoniczny · ") + bpmTxt + " · " + bLabel;
             else if (!promptText.isEmpty() || !mood.isEmpty()) reason = (isEn ? "AI filter · " : "Filtr AI · ") + bpmTxt + " · " + simPct + "%";
             else if (prevForReason >= 0 && camPrev >= 0.85f && bpmMatch >= 40) reason = bpmTxt + (isEn ? " (smooth mix) · " : " (płynne przejście) · ") + simPct + "%";
             else if (dNorm >= 0.65f && !isSeed[bestI]) reason = bpmTxt + (isEn ? " · niche (" : " · nisza (") + bLabel + ") · " + simPct + "%";
@@ -922,7 +975,7 @@ public class VectorEngine {
             res.put("tracks", outTracks).put("engine", "pro-v5-apk-" + bName).put("time_bucket", bName)
                .put("pool_size", candPool.size()).put("max_fit", maxFit);
         } catch (Throwable ignored) {}
-        LogBus.add("AI", "PRO v5 (klaster#" + currClusterIdx + ", wM=" + Math.round(wMert*100) + "%/wD=" + Math.round(cw[4]*100) + "%): " + outTracks.length() + " utw. (pula=" + candPool.size() + ")");
+        LogBus.add("AI", "PRO v5 (klaster#" + currClusterIdx + (partyOverride ? ", PARTY" : "") + (fatiguePivot ? ", PIVOT" : "") + "): " + outTracks.length() + " utw. (pula=" + candPool.size() + ")");
         return res;
     }
 
