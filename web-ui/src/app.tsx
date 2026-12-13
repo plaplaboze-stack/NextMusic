@@ -586,6 +586,10 @@ const ProfileHeaderHost = memo(function ProfileHeaderHost({ lang, setLang }: { l
             <Sparkles />
             <span>{isEn ? 'Welcome screen' : 'Ekran powitania'}</span>
           </GlassDropdownMenuItem>
+          <GlassDropdownMenuItem onSelect={() => window.openAnalysisSheet?.()}>
+            <svg viewBox="0 0 24 24" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+            <span>{isEn ? 'AI Analysis' : 'Analiza AI'}</span>
+          </GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => window.openLogsModal?.()}>
             <FileText />
             <span>{isEn ? 'System logs' : 'Logi systemu'}</span>
@@ -935,6 +939,17 @@ function LiquidGlassShell() {
           );
         }
       } else if (window.state?.view === 'ai-queue') {
+        const hdr = document.querySelector('#viewport > .section-header');
+        if (hdr) {
+          add('ai-open-an', hdr,
+            <div className="flex items-center justify-between w-full">
+              <div className="section-title">{en ? 'Session settings' : 'Ustawienia sesji'}</div>
+              <GlassButton size="sm" material="tinted" className="bg-zinc-900/80 text-white !h-8 !px-3 text-xs border border-white/15" onClick={() => window.openAnalysisSheet?.()}>
+                {en ? 'AI Analysis' : 'Analiza AI'}
+              </GlassButton>
+            </div>
+          );
+        }
         const sp = document.querySelector('#viewport .sliders-panel');
         if (sp && !document.getElementById('ai-real-switch-wrap')) {
           const swDiv = document.createElement('div');
