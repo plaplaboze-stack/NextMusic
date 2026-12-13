@@ -14,7 +14,8 @@ public class VectorEngine {
     public float[][] mert, mel, rhy, tim, mulan;
     public float[] bpm, energy, loudness, popularity;
     public String[] camelot, genres, lang;
-    public float[] brightness, vocalness, percussive;
+    public float[] brightness, vocalness, percussive, dynVar;
+    public float[][] dspVec;
     public boolean[] isSeed;
     public List<float[]> clusters = new ArrayList<>();
     private final Context ctx;
@@ -88,7 +89,7 @@ public class VectorEngine {
             mert = new float[n][]; mel = dMel > 0 ? new float[n][] : null; rhy = dRhy > 0 ? new float[n][] : null;
             tim = dTim > 0 ? new float[n][] : null; mulan = dMulan > 0 ? new float[n][] : null;
             bpm = new float[n]; energy = new float[n]; loudness = new float[n]; popularity = new float[n];
-            camelot = new String[n]; genres = new String[n]; lang = new String[n]; brightness = new float[n]; vocalness = new float[n]; percussive = new float[n]; isSeed = new boolean[n];
+            camelot = new String[n]; genres = new String[n]; lang = new String[n]; brightness = new float[n]; vocalness = new float[n]; percussive = new float[n]; dynVar = new float[n]; dspVec = new float[n][]; isSeed = new boolean[n];
             byte[] camBuf = new byte[4];
             for (int i = 0; i < n; i++) {
                 JSONObject mo = mArr.getJSONObject(i); metaList.add(mo); idToIdx.put(mo.optString("id"), i);
@@ -96,6 +97,8 @@ public class VectorEngine {
                 brightness[i] = (float) mo.optDouble("brightness", -1.0);
                 vocalness[i] = (float) mo.optDouble("vocalness", -1.0);
                 percussive[i] = (float) mo.optDouble("percussive", -1.0);
+                dynVar[i] = (float) mo.optDouble("dyn_var", -1.0);
+                dspVec[i] = parseDspVec(mo.optJSONArray("dsp_vec"));
                 String lg = mo.optString("lang", "");
                 lang[i] = lg.isEmpty() ? detectLang(mo.optString("title", "") + " " + mo.optString("artist", "") + " " + genres[i]) : lg; mert[i] = readNormHalfVec(dis, dMert);
                 if (mel != null) mel[i] = readNormHalfVec(dis, dMel);
@@ -140,6 +143,91 @@ public class VectorEngine {
         for (int j = 0; j < k; j++) clusters.add(cents[j]);
     }
 
+    private static float[] parseDspVec(JSONArray arr) {
+        if (arr == null || arr.length() < 12) return null;
+        int len = Math.min(25, arr.length());
+        float[] v = new float[25];
+        double s = 0;
+        for (int i = 0; i < len; i++) {
+            v[i] = (float) arr.optDouble(i, 0.0);
+            s += v[i] * v[i];
+        }
+        float inv = (float) (1.0 / (Math.sqrt(s) + 1e-9));
+        for (int i = 0; i < 25; i++) v[i] *= inv;
+        return v;
+    }
+
+    public synchronized float[][] synthesizeAcousticVectors(JSONObject tr, float b, String cam, float e, float loud, float bright, float vocal, float perc, float[] mfcc, float[] chroma) {
+        float[] vMert = new float[dMert];
+        float[] vMel = new float[dMel];
+        float[] vRhy = new float[dRhy];
+        float[] vTim = new float[dTim];
+
+        String pId = tr.optString("_parent_id", "");
+        Integer pix = !pId.isEmpty() ? idToIdx.get(pId) : null;
+
+        if (n > 0 && mert != null) {
+            float[] bestD = {999f, 999f, 999f, 999f, 999f};
+            int[] bestI = {-1, -1, -1, -1, -1};
+            for (int i = 0; i < n; i++) {
+                float db = (bpm[i] - b) / 35f;
+                float de = (energy[i] - e) / 0.25f;
+                float dl = (loudness[i] - loud) / 6f;
+                float dbr = (brightness[i] >= 0 ? (brightness[i] - bright) : 0f) / 0.30f;
+                float dv = (vocalness[i] >= 0 ? (vocalness[i] - vocal) : 0f) / 0.30f;
+                float dp = (percussive[i] >= 0 ? (percussive[i] - perc) : 0f) / 0.30f;
+                float dist = db * db + de * de + dl * dl + dbr * dbr + dv * dv + dp * dp;
+                if (pix != null && i == pix) dist *= 0.55f;
+                for (int k = 0; k < 5; k++) {
+                    if (dist < bestD[k]) {
+                        for (int m = 4; m > k; m--) { bestD[m] = bestD[m - 1]; bestI[m] = bestI[m - 1]; }
+                        bestD[k] = dist; bestI[k] = i; break;
+                    }
+                }
+            }
+            float wSum = 0f;
+            for (int k = 0; k < 5; k++) {
+                int ix = bestI[k];
+                if (ix < 0) continue;
+                float w = (float) Math.exp(-bestD[k] * 0.45);
+                wSum += w;
+                for (int d = 0; d < dMert; d++) vMert[d] += w * mert[ix][d];
+                if (mel != null && mel[ix] != null) for (int d = 0; d < dMel; d++) vMel[d] += w * mel[ix][d];
+                if (rhy != null && rhy[ix] != null) for (int d = 0; d < dRhy; d++) vRhy[d] += w * rhy[ix][d];
+                if (tim != null && tim[ix] != null) for (int d = 0; d < dTim; d++) vTim[d] += w * tim[ix][d];
+            }
+            if (wSum == 0f && !clusters.isEmpty()) System.arraycopy(clusters.get(0), 0, vMert, 0, dMert);
+        }
+
+        float[] feat = new float[29];
+        if (mfcc != null) System.arraycopy(mfcc, 0, feat, 0, Math.min(13, mfcc.length));
+        if (chroma != null) System.arraycopy(chroma, 0, feat, 13, Math.min(12, chroma.length));
+        feat[25] = (b - 115f) / 40f;
+        feat[26] = e - 0.5f;
+        feat[27] = bright - 0.5f;
+        feat[28] = perc - 0.5f;
+
+        Random prng = new Random(1337L);
+        float alpha = (n > 0) ? 0.16f : 1.0f;
+        for (int f = 0; f < 29; f++) {
+            float fv = feat[f] * alpha;
+            for (int t = 0; t < 16; t++) {
+                int dm = prng.nextInt(dMert);
+                float sign = prng.nextBoolean() ? 1f : -1f;
+                vMert[dm] += fv * sign * 0.25f;
+            }
+            for (int t = 0; t < 6; t++) {
+                int ds = prng.nextInt(dTim);
+                float sign = prng.nextBoolean() ? 1f : -1f;
+                if (f < 13 || f == 27) vTim[ds] += fv * sign * 0.35f;
+                if (f >= 13 && f < 25) vMel[ds] += fv * sign * 0.35f;
+                if (f >= 25) vRhy[ds] += fv * sign * 0.35f;
+            }
+        }
+        normVec(vMert); normVec(vMel); normVec(vRhy); normVec(vTim);
+        return new float[][]{vMert, vMel, vRhy, vTim};
+    }
+
     public synchronized int[] appendTrack(JSONObject tr, float[] vMert, float[] vMel, float[] vRhy, float[] vTim, float b, String cam, float e, float loud, float pop) {
         String vid = tr.optString("id");
         if (idToIdx.containsKey(vid)) return new int[]{1, 0};
@@ -150,19 +238,26 @@ public class VectorEngine {
             cPct = Math.round(Math.max(0f, Math.min(1f, bs)) * 100f);
         }
         int newN = n + 1; idToIdx.put(vid, n); metaList.add(tr);
-        mert = Arrays.copyOf(mert, newN); mert[n] = vMert;
-        if (mel != null) { mel = Arrays.copyOf(mel, newN); mel[n] = vMel != null ? normRet(vMel) : new float[dMel]; }
-        if (rhy != null) { rhy = Arrays.copyOf(rhy, newN); rhy[n] = vRhy != null ? normRet(vRhy) : new float[dRhy]; }
-        if (tim != null) { tim = Arrays.copyOf(tim, newN); tim[n] = vTim != null ? normRet(vTim) : new float[dTim]; }
+        mert = mert == null ? new float[newN][] : Arrays.copyOf(mert, newN); mert[n] = vMert;
+        mel = mel == null ? new float[newN][] : Arrays.copyOf(mel, newN); mel[n] = vMel != null ? normRet(vMel) : new float[dMel];
+        rhy = rhy == null ? new float[newN][] : Arrays.copyOf(rhy, newN); rhy[n] = vRhy != null ? normRet(vRhy) : new float[dRhy];
+        tim = tim == null ? new float[newN][] : Arrays.copyOf(tim, newN); tim[n] = vTim != null ? normRet(vTim) : new float[dTim];
         if (mulan != null) { mulan = Arrays.copyOf(mulan, newN); mulan[n] = new float[dMulan]; }
-        bpm = Arrays.copyOf(bpm, newN); bpm[n] = b; energy = Arrays.copyOf(energy, newN); energy[n] = e;
-        loudness = Arrays.copyOf(loudness, newN); loudness[n] = loud; popularity = Arrays.copyOf(popularity, newN); popularity[n] = pop;
-        camelot = Arrays.copyOf(camelot, newN); camelot[n] = cam; genres = Arrays.copyOf(genres, newN); genres[n] = tr.optString("genre", "");
-        brightness = Arrays.copyOf(brightness, newN); brightness[n] = (float) tr.optDouble("brightness", -1.0);
-        vocalness = Arrays.copyOf(vocalness, newN); vocalness[n] = (float) tr.optDouble("vocalness", -1.0);
-        percussive = Arrays.copyOf(percussive, newN); percussive[n] = (float) tr.optDouble("percussive", -1.0);
-        lang = Arrays.copyOf(lang, newN); lang[n] = detectLang(tr.optString("title", "") + " " + tr.optString("artist", "") + " " + genres[n]);
-        isSeed = Arrays.copyOf(isSeed, newN); isSeed[n] = false; n = newN; ready = true;
+        bpm = bpm == null ? new float[newN] : Arrays.copyOf(bpm, newN); bpm[n] = b;
+        energy = energy == null ? new float[newN] : Arrays.copyOf(energy, newN); energy[n] = e;
+        loudness = loudness == null ? new float[newN] : Arrays.copyOf(loudness, newN); loudness[n] = loud;
+        popularity = popularity == null ? new float[newN] : Arrays.copyOf(popularity, newN); popularity[n] = pop;
+        camelot = camelot == null ? new String[newN] : Arrays.copyOf(camelot, newN); camelot[n] = cam;
+        genres = genres == null ? new String[newN] : Arrays.copyOf(genres, newN); genres[n] = tr.optString("genre", "");
+        brightness = brightness == null ? new float[newN] : Arrays.copyOf(brightness, newN); brightness[n] = (float) tr.optDouble("brightness", -1.0);
+        vocalness = vocalness == null ? new float[newN] : Arrays.copyOf(vocalness, newN); vocalness[n] = (float) tr.optDouble("vocalness", -1.0);
+        percussive = percussive == null ? new float[newN] : Arrays.copyOf(percussive, newN); percussive[n] = (float) tr.optDouble("percussive", -1.0);
+        dynVar = dynVar == null ? new float[newN] : Arrays.copyOf(dynVar, newN); dynVar[n] = (float) tr.optDouble("dyn_var", -1.0);
+        dspVec = dspVec == null ? new float[newN][] : Arrays.copyOf(dspVec, newN); dspVec[n] = parseDspVec(tr.optJSONArray("dsp_vec"));
+        lang = lang == null ? new String[newN] : Arrays.copyOf(lang, newN); lang[n] = detectLang(tr.optString("title", "") + " " + tr.optString("artist", "") + " " + genres[n]);
+        isSeed = isSeed == null ? new boolean[newN] : Arrays.copyOf(isSeed, newN); isSeed[n] = false;
+        n = newN; ready = true;
+        if (clusters.isEmpty() || n % 20 == 1) buildTasteClusters();
         return new int[]{cNum, cPct};
     }
 

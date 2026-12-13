@@ -120,7 +120,7 @@ public class AudioAnalyzer {
     public static Object[] analyzeDj(float[] y) {
         double sq = 0; for (float v : y) sq += v * v;
         float rms = (float) Math.sqrt(sq / Math.max(1, y.length)) + 1e-9f, loudDb = (float) (20.0 * Math.log10(rms));
-        int hop = 512, nFrames = y.length / hop; float bpm = 120f, energy = 0.5f, percussive = 0.45f;
+        int hop = 512, nFrames = y.length / hop; float bpm = 120f, energy = 0.5f, percussive = 0.45f, dynVar = 0.4f;
         if (nFrames > 40) {
             float[] fRms = new float[nFrames];
             double meanFRms = 0;
@@ -134,6 +134,9 @@ public class AudioAnalyzer {
             float[] flux = new float[nFrames - 1]; double fm = 0;
             for (int i = 0; i < flux.length; i++) { flux[i] = Math.max(0f, fRms[i + 1] - fRms[i]); fm += flux[i]; }
             fm /= flux.length;
+            double varSum = 0;
+            for (int f = 0; f < nFrames; f++) { double df = fRms[f] - meanFRms; varSum += df * df; }
+            dynVar = (float) Math.max(0.0, Math.min(1.0, (Math.sqrt(varSum / nFrames) / (meanFRms + 1e-6)) * 1.45));
             energy = (float) Math.max(0.05, Math.min(1.0, (rms * 4.2 + fm * 12.0) / 2.0));
             percussive = (float) Math.max(0.05, Math.min(1.0, (fm / (meanFRms + 1e-6)) * 2.6));
             for (int i = 0; i < flux.length; i++) flux[i] -= (float) fm;
@@ -145,9 +148,22 @@ public class AudioAnalyzer {
         for (int i = 0; i < nFft; i++) win[i] = 0.5 * (1.0 - Math.cos(2.0 * Math.PI * i / (nFft - 1)));
         int step = Math.max(1, (y.length - nFft) / 16);
         double centNum = 0, centDen = 0, eLow = 0, eVocal = 0, eHigh = 0;
+        int nMel = 26;
+        int[] melBin = new int[nMel + 2];
+        double mLo = 2595.0 * Math.log10(1.0 + 50.0 / 700.0);
+        double mHi = 2595.0 * Math.log10(1.0 + 10200.0 / 700.0);
+        for (int m = 0; m < nMel + 2; m++) {
+            double mel = mLo + (mHi - mLo) * m / (nMel + 1.0);
+            double hz = 700.0 * (Math.pow(10.0, mel / 2595.0) - 1.0);
+            melBin[m] = Math.max(7, Math.min(1749, (int) Math.round(hz * nFft / 24000.0)));
+        }
+        double[] logMelSum = new double[nMel];
+        int melFrames = 0;
         for (int start = 0; start < Math.max(1, y.length - nFft); start += step) {
             for (int i = 0; i < nFft; i++) { re[i] = y[start + i] * win[i]; im[i] = 0; }
             fft(re, im);
+            double[] melE = new double[nMel];
+            melFrames++;
             for (int bin = 7; bin < 1750; bin++) {
                 double mag = Math.sqrt(re[bin] * re[bin] + im[bin] * im[bin]);
                 double freq = bin * 24000.0 / nFft;
@@ -162,8 +178,34 @@ public class AudioAnalyzer {
                     if (midi < 0) midi += 12;
                     chroma[midi] += mag;
                 }
+                for (int m = 0; m < nMel; m++) {
+                    int b0 = melBin[m], b1 = melBin[m + 1], b2 = melBin[m + 2];
+                    if (bin >= b0 && bin <= b2) {
+                        double w = bin <= b1 ? (double) (bin - b0 + 1) / Math.max(1, b1 - b0 + 1) : (double) (b2 - bin + 1) / Math.max(1, b2 - b1 + 1);
+                        melE[m] += pwr * w;
+                    }
+                }
             }
+            for (int m = 0; m < nMel; m++) logMelSum[m] += Math.log(melE[m] + 1e-6);
         }
+        float[] mfcc = new float[13];
+        if (melFrames > 0) {
+            for (int m = 0; m < nMel; m++) logMelSum[m] /= melFrames;
+            double mNorm = 0;
+            for (int c = 0; c < 13; c++) {
+                double s = 0;
+                for (int m = 0; m < nMel; m++) s += logMelSum[m] * Math.cos(Math.PI * c * (m + 0.5) / nMel);
+                mfcc[c] = (float) s;
+                mNorm += s * s;
+            }
+            float invM = (float) (1.0 / (Math.sqrt(mNorm) + 1e-9));
+            for (int c = 0; c < 13; c++) mfcc[c] *= invM;
+        }
+        float[] chromaNorm = new float[12];
+        double cNorm = 0;
+        for (int i = 0; i < 12; i++) cNorm += chroma[i] * chroma[i];
+        float invC = (float) (1.0 / (Math.sqrt(cNorm) + 1e-9));
+        for (int i = 0; i < 12; i++) chromaNorm[i] = (float) (chroma[i] * invC);
         float brightness = (float) Math.max(0.05, Math.min(1.0, ((centNum / (centDen + 1e-9)) - 350.0) / 4200.0));
         float vocalness = (float) Math.max(0.05, Math.min(1.0, (eVocal / (eLow + eVocal + eHigh + 1e-9)) * 1.45));
         String cam = "8A"; double bestC = -999;
@@ -171,7 +213,7 @@ public class AudioAnalyzer {
             double mc = corrShift(chroma, MAJ_PROF, s), nc = corrShift(chroma, MIN_PROF, s);
             if (mc > bestC) { bestC = mc; cam = CAM_MAJ[s]; } if (nc > bestC) { bestC = nc; cam = CAM_MIN[s]; }
         }
-        return new Object[]{bpm, cam, energy, loudDb, brightness, vocalness, percussive};
+        return new Object[]{bpm, cam, energy, loudDb, brightness, vocalness, percussive, dynVar, mfcc, chromaNorm};
     }
 
     private static double corrShift(double[] a, double[] b, int shift) {

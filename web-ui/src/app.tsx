@@ -1,7 +1,10 @@
 import React, { useEffect, useState, useCallback, useRef, memo } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { createPortal } from 'react-dom';
-import { Home, Library, Settings, ChevronDown, Tv, User, X, Play, RefreshCw, Bookmark, ArrowLeft, Plus, LogOut, FileText, Globe, Sparkles } from 'lucide-react';
+import {
+  Home, Library, Settings, ChevronDown, Tv, User, X, Play, RefreshCw,
+  Bookmark, ArrowLeft, Plus, LogOut, FileText, Globe, Sparkles
+} from 'lucide-react';
 import { GlassTabs } from '@/components/liquid-glass/glass-tabs';
 import { GlassButton } from '@/components/liquid-glass/glass-button';
 import { GlassActionButton } from '@/components/liquid-glass/glass-action-button';
@@ -12,6 +15,7 @@ import { GlassInput } from '@/components/liquid-glass/glass-input';
 import { GlassCard } from '@/components/liquid-glass/glass-card';
 import { GlassBadge } from '@/components/liquid-glass/glass-badge';
 import { GlassSlideToConfirm } from '@/components/liquid-glass/glass-slide-to-confirm';
+import { GlassAccordion, GlassAccordionItem, GlassAccordionTrigger, GlassAccordionContent } from '@/components/liquid-glass/glass-accordion';
 import { RangeSlider } from '@/components/liquid-glass/controls/RangeSlider';
 import { Switch } from '@/components/liquid-glass/controls/Switch';
 
@@ -26,7 +30,7 @@ declare global {
     loadDemoMode?: () => void; saveConfigAndConnect?: () => void; connectGoogle?: () => void;
     openNowPlaying?: (open: boolean) => void; openQlSheet?: (m: string) => void;
     toggleVideoBox?: () => void; toggleProfileMenu?: (force?: boolean) => void; updateAuthHeader?: () => void;
-    openLogsModal?: () => void; openAnalysisSheet?: () => void;
+    openLogsModal?: () => void; openAnalysisSheet?: () => void; closeAnalysisSheet?: () => void;
     playTrackList?: (t: any[], i: number) => void; __lastAnContinuous?: boolean;
     __getLang?: () => string; __setLang?: (l: string) => void;
     selectHomeMood?: (m: string) => void;
@@ -65,6 +69,18 @@ const SessionSlidersIcon = (
     <line x1="21" x2="12" y1="12" y2="12" /><line x1="8" x2="3" y1="12" y2="12" />
     <line x1="21" x2="16" y1="20" y2="20" /><line x1="12" x2="3" y1="20" y2="20" />
     <line x1="14" x2="14" y1="2" y2="6" /><line x1="8" x2="8" y1="10" y2="14" /><line x1="16" x2="16" y1="18" y2="22" />
+  </svg>
+);
+
+const SearchSvg = (
+  <svg viewBox="0 0 24 24" width={15} height={15} fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round">
+    <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
+  </svg>
+);
+
+const StopSvg = (
+  <svg viewBox="0 0 24 24" width={13} height={13} fill="currentColor">
+    <rect x="5" y="5" width="14" height="14" rx="2.5" />
   </svg>
 );
 
@@ -309,6 +325,628 @@ const WelcomeScreenHost = memo(function WelcomeScreenHost({ lang, setLang }: { l
         </GlassDialogContent>
       </GlassDialog>
     </>,
+    document.body
+  );
+});
+
+const AnalysisSheetHost = memo(function AnalysisSheetHost({ lang }: { lang: string }) {
+  const isEn = lang === 'en';
+  const [open, setOpen] = useState<boolean>(false);
+  const [anData, setAnData] = useState<any>(null);
+  const [artistsData, setArtistsData] = useState<any[]>([]);
+  const [totalArtists, setTotalArtists] = useState<number>(0);
+
+  const [battVal, setBattVal] = useState<number>(() => {
+    const saved = localStorage.getItem('pm_min_batt');
+    return saved !== null ? Number(saved) : 20;
+  });
+  const battDraftRef = useRef<number>(battVal);
+  const battDraggingRef = useRef<boolean>(false);
+  const battReleaseBoundRef = useRef<boolean>(false);
+
+  const [artistQuery, setArtistQuery] = useState<string>('');
+  const [artistResults, setArtistResults] = useState<any[]>([]);
+  const [artistSearching, setArtistSearching] = useState<boolean>(false);
+
+  const [analyzedFilter, setAnalyzedFilter] = useState<string>('');
+  const [artistsLimit, setArtistsLimit] = useState<number>(12);
+  const [pendingLimit, setPendingLimit] = useState<number>(4);
+  const [recentLimit, setRecentLimit] = useState<number>(4);
+
+  const fetchAnalysis = useCallback(async (force = false) => {
+    if (!force && battDraggingRef.current) return;
+    try {
+      const r = await fetch('/api/analysis-details');
+      if (!r.ok) return;
+      const d = await r.json();
+      setAnData(d);
+      const st = d?.status || {};
+      window.__lastAnContinuous = Boolean(st.continuous);
+      if (!battDraggingRef.current && st.min_battery_pct !== undefined && st.min_battery_pct !== null) {
+        const srvB = Number(st.min_battery_pct);
+        battDraftRef.current = srvB;
+        setBattVal(srvB);
+        localStorage.setItem('pm_min_batt', String(srvB));
+      }
+    } catch {}
+  }, []);
+
+  const fetchAnalyzedArtists = useCallback(async () => {
+    try {
+      const r = await fetch('/api/analyzed-artists');
+      if (!r.ok) return;
+      const d = await r.json();
+      setArtistsData(Array.isArray(d.artists) ? d.artists : []);
+      setTotalArtists(Number(d.total_artists || 0));
+    } catch {}
+  }, []);
+
+  useEffect(() => {
+    const onSync = (e: any) => {
+      const nextOpen = Boolean(e?.detail?.open ?? document.getElementById('an-sheet')?.classList.contains('open'));
+      setOpen(nextOpen);
+      if (nextOpen) {
+        setPendingLimit(4);
+        setRecentLimit(4);
+        setArtistsLimit(12);
+        fetchAnalysis(true);
+        fetchAnalyzedArtists();
+      }
+    };
+    window.addEventListener('pm-an-sync', onSync);
+    return () => window.removeEventListener('pm-an-sync', onSync);
+  }, [fetchAnalysis, fetchAnalyzedArtists]);
+
+  useEffect(() => {
+    if (!open) return;
+    const t1 = setInterval(() => fetchAnalysis(false), 2600);
+    const t2 = setInterval(() => fetchAnalyzedArtists(), 9000);
+    return () => { clearInterval(t1); clearInterval(t2); };
+  }, [open, fetchAnalysis, fetchAnalyzedArtists]);
+
+  const commitBattery = useCallback(async (val: number) => {
+    const clamped = Math.max(0, Math.min(80, Math.round(val)));
+    localStorage.setItem('pm_min_batt', String(clamped));
+    try {
+      await fetch('/api/worker-config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ min_battery_pct: clamped }),
+      });
+      window.showToast?.(
+        clamped === 0
+          ? (isEn ? 'Battery limit disabled' : 'Limit baterii wyłączony')
+          : (isEn ? `Battery threshold: ${clamped}%` : `Próg baterii: ${clamped}%`)
+      );
+      fetchAnalysis(true);
+    } catch {}
+  }, [fetchAnalysis, isEn]);
+
+  const armBattRelease = () => {
+    battDraggingRef.current = true;
+    if (battReleaseBoundRef.current) return;
+    battReleaseBoundRef.current = true;
+    const onEnd = () => {
+      battReleaseBoundRef.current = false;
+      battDraggingRef.current = false;
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('touchend', onEnd, true);
+      commitBattery(battDraftRef.current);
+    };
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('touchend', onEnd, true);
+  };
+
+  const handleStart = async () => {
+    try {
+      await fetch('/api/worker/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      window.showToast?.(isEn ? 'AI Analyzer started' : 'Uruchomiono analizę AI');
+      fetchAnalysis(true);
+    } catch {}
+  };
+
+  const handleStop = async () => {
+    try {
+      await fetch('/api/worker/stop', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      window.showToast?.(isEn ? 'AI Analyzer stopped' : 'Zatrzymano analizę AI');
+      fetchAnalysis(true);
+    } catch {}
+  };
+
+  const handleSearchArtist = async () => {
+    const q = artistQuery.trim();
+    if (!q) {
+      setArtistResults([]);
+      return;
+    }
+    setArtistSearching(true);
+    try {
+      const r = await fetch('/api/artists/search?q=' + encodeURIComponent(q));
+      const d = await r.json();
+      setArtistResults(Array.isArray(d.artists) ? d.artists : []);
+    } catch {
+      setArtistResults([{ name: q, thumb: '', indexed_count: 0 }]);
+    } finally {
+      setArtistSearching(false);
+    }
+  };
+
+  const handleAnalyzeArtist = async (name: string) => {
+    if (!name.trim()) return;
+    try {
+      await fetch('/api/artist/analyze-all', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: name.trim() }),
+      });
+      window.showToast?.(isEn ? `Analyzing ${name}` : `Dodano do analizy: ${name}`);
+      fetchAnalysis(true);
+    } catch {}
+  };
+
+  if (!open) return null;
+
+  const s = anData?.status || {};
+  const ov = anData?.overview || {};
+  const pending = anData?.pending || [];
+  const recent = anData?.recent_analyzed || [];
+  const failed = anData?.failed || [];
+  const bins = ov?.bpm_bins || [];
+  const isRunning = Boolean(s.continuous) && !Boolean(s.stopped_by_user);
+
+  const statusText = s.stopped_by_user
+    ? (isEn ? 'Stopped' : 'Zatrzymano')
+    : s.paused_reason
+    ? s.paused_reason
+    : s.active
+    ? s.current_track
+    : isRunning
+    ? (isEn ? 'Looking for tracks...' : 'Szukam kolejnych utworów...')
+    : (isEn ? 'Idle' : 'Gotowy (oczekuje)');
+
+  const badgeLabel = s.paused_reason
+    ? (isEn ? 'Paused' : 'Wstrzymana')
+    : isRunning || s.active
+    ? (isEn ? 'Active' : 'Aktywna')
+    : (isEn ? 'Stopped' : 'Zatrzymana');
+
+  const badgeColor = s.paused_reason ? '#f59e0b' : (isRunning || s.active ? '#22c55e' : '#ef4444');
+
+  const fQuery = analyzedFilter.trim().toLowerCase();
+  const filteredArtists = fQuery
+    ? artistsData.filter((a: any) =>
+        (a.name || '').toLowerCase().includes(fQuery) ||
+        (a.tracks || []).some((t: any) => (t.title || '').toLowerCase().includes(fQuery))
+      )
+    : artistsData;
+  const visibleArtists = filteredArtists.slice(0, fQuery ? 20 : artistsLimit);
+
+  return createPortal(
+    <div
+      className="fixed inset-0 flex flex-col text-white select-none"
+      style={{
+        zIndex: 2147482000,
+        background:
+          'radial-gradient(circle at 15% 10%, rgba(34, 197, 94, 0.18), transparent 44%), ' +
+          'radial-gradient(circle at 88% 18%, rgba(255, 46, 76, 0.16), transparent 42%), #07080b',
+        backdropFilter: 'blur(28px)',
+        WebkitBackdropFilter: 'blur(28px)',
+      }}
+    >
+      {/* Topbar */}
+      <div className="flex items-center justify-between px-4 pb-3 pt-[max(12px,env(safe-area-inset-top))] border-b border-white/10">
+        <GlassButton
+          aria-label={isEn ? 'Back' : 'Wróć'}
+          size="sm"
+          material="clear"
+          className="!h-9 !w-9 !px-0 !bg-white/10 !border-white/20 !text-white"
+          onClick={() => window.closeAnalysisSheet?.()}
+        >
+          <ArrowLeft size={17} />
+        </GlassButton>
+        <div className="flex items-center gap-2">
+          <span className="text-[16px] font-extrabold tracking-tight">{isEn ? 'AI Analysis' : 'Analiza AI'}</span>
+          <GlassBadge dotColor={badgeColor} speed={0.45} className="!w-24 !bg-zinc-900/80 border border-white/15">
+            {badgeLabel}
+          </GlassBadge>
+        </div>
+        <GlassButton
+          aria-label={isEn ? 'Refresh' : 'Odśwież'}
+          size="sm"
+          material="clear"
+          className="!h-9 !w-9 !px-0 !bg-white/10 !border-white/20 !text-white"
+          onClick={() => { fetchAnalysis(true); fetchAnalyzedArtists(); }}
+        >
+          <RefreshCw size={15} />
+        </GlassButton>
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-3.5 pb-[max(28px,env(safe-area-inset-bottom))]">
+        {/* 1. Status + Start / Stop */}
+        <GlassCard
+          material="tinted"
+          tint={0.62}
+          blur={16}
+          className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-white/55">
+              {isEn ? 'Background DSP Engine' : 'Silnik analizy w tle (DSP)'}
+            </span>
+            <span className="text-[11px] font-semibold text-white/60">
+              {isEn ? 'Index' : 'Indeks'}: <strong className="text-white">{s.total_index || 0}</strong> · +{s.processed_session || 0}
+            </span>
+          </div>
+
+          <div className="text-[15px] font-bold text-white leading-snug break-words">
+            {statusText}
+          </div>
+          {s.current_stage ? (
+            <div className="text-[12px] font-medium text-emerald-300/90 -mt-1.5">{s.current_stage}</div>
+          ) : null}
+
+          <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold text-white/80">
+            <span className="px-2.5 py-1 rounded-full bg-white/10 border border-white/10">
+              {isEn ? 'Queue' : 'Kolejka'}: {pending.length}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-white/10 border border-white/10">
+              {isEn ? 'Battery' : 'Bateria'}: {s.battery_pct !== undefined && s.battery_pct !== null ? `${s.battery_pct}%` : '—'}{s.battery_charging ? ' ⚡' : ''}
+            </span>
+            <span className="px-2.5 py-1 rounded-full bg-emerald-500/15 border border-emerald-400/20 text-emerald-200">
+              MFCC + Chroma + Camelot
+            </span>
+          </div>
+
+          <GlassButtonGroup
+            aria-label="Analyzer control"
+            size="md"
+            material="clear"
+            className="w-full bg-black/35 text-white [&_button]:flex-1 [&_button]:justify-center"
+          >
+            <GlassButtonGroupItem
+              onClick={handleStart}
+              className={isRunning ? '!bg-emerald-500/30 !text-emerald-200 font-bold' : 'font-semibold'}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <Play size={13} />
+                <span>Start</span>
+              </span>
+            </GlassButtonGroupItem>
+            <GlassButtonGroupSeparator />
+            <GlassButtonGroupItem
+              onClick={handleStop}
+              className={!isRunning ? '!bg-rose-500/25 !text-rose-200 font-bold' : 'font-semibold'}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {StopSvg}
+                <span>Stop</span>
+              </span>
+            </GlassButtonGroupItem>
+          </GlassButtonGroup>
+        </GlassCard>
+
+        {/* 2. Próg baterii */}
+        <GlassCard
+          material="tinted"
+          tint={0.62}
+          blur={16}
+          className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-2"
+        >
+          <div className="flex items-center justify-between">
+            <span className="text-[13px] font-bold text-white">
+              {isEn ? 'Battery threshold (pause below)' : 'Próg baterii (nie analizuj poniżej)'}
+            </span>
+            <span className="text-[13px] font-extrabold text-emerald-300 px-2.5 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/20">
+              {battVal === 0 ? (isEn ? 'Off' : 'Wył.') : `${battVal}%`}
+            </span>
+          </div>
+          <div
+            className="w-full touch-none select-none py-1"
+            style={{ touchAction: 'none' }}
+            onPointerDownCapture={armBattRelease}
+            onTouchStartCapture={armBattRelease}
+          >
+            <RangeSlider
+              min={0}
+              max={80}
+              step={5}
+              value={battVal}
+              label=""
+              showValue={false}
+              theme="dark"
+              color="#22c55e"
+              size="md"
+              onChange={(v: number) => {
+                battDraftRef.current = v;
+                setBattVal(v);
+              }}
+            />
+          </div>
+        </GlassCard>
+
+        {/* 3. Szukaj wykonawcy i dodaj do analizy */}
+        <GlassCard
+          material="tinted"
+          tint={0.62}
+          blur={16}
+          className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-3"
+        >
+          <div className="text-[14px] font-extrabold text-white">
+            {isEn ? 'Add artist to analysis' : 'Dodaj wykonawcę do analizy'}
+          </div>
+          <div className="flex items-center gap-2">
+            <GlassInput
+              size="sm"
+              material="tinted"
+              placeholder={isEn ? 'Search artist...' : 'Wpisz nazwę wykonawcy...'}
+              clearLabel={isEn ? 'Clear' : 'Wyczyść'}
+              value={artistQuery}
+              onValueChange={(v: string) => setArtistQuery(v)}
+              onKeyDown={(e: any) => { if (e.key === 'Enter') handleSearchArtist(); }}
+              className="flex-1 bg-white/10 text-white border border-white/15"
+              inputClassName="text-white placeholder:text-white/45"
+            />
+            <GlassButton
+              size="sm"
+              material="tinted"
+              className="!h-8 !px-3.5 bg-white/15 text-white border border-white/20 shrink-0"
+              onClick={handleSearchArtist}
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {SearchSvg}
+                <span>{artistSearching ? '...' : (isEn ? 'Find' : 'Szukaj')}</span>
+              </span>
+            </GlassButton>
+          </div>
+          {artistResults.length > 0 && (
+            <div className="flex flex-col gap-2">
+              {artistResults.slice(0, 6).map((ar: any) => (
+                <div key={ar.name} className="flex items-center justify-between gap-2.5 p-2 rounded-2xl bg-white/5 border border-white/10">
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-bold text-white truncate">{ar.name}</div>
+                    <div className="text-[11px] text-white/55">
+                      {isEn ? `In index: ${ar.indexed_count || 0}` : `W indeksie: ${ar.indexed_count || 0} utw.`}
+                    </div>
+                  </div>
+                  <GlassButton
+                    size="sm"
+                    material="tinted"
+                    className="!h-8 !px-3 bg-emerald-500/25 border border-emerald-400/30 text-emerald-100 font-semibold shrink-0"
+                    onClick={() => handleAnalyzeArtist(ar.name)}
+                  >
+                    <span className="inline-flex items-center gap-1">
+                      <Plus size={13} />
+                      <span>{isEn ? 'Analyze' : 'Analizuj'}</span>
+                    </span>
+                  </GlassButton>
+                </div>
+              ))}
+            </div>
+          )}
+        </GlassCard>
+
+        {/* 4. Przeanalizowani artyści i ich utwory */}
+        <GlassCard
+          material="tinted"
+          tint={0.62}
+          blur={16}
+          className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[14px] font-extrabold text-white">
+              {isEn ? `Analyzed artists (${totalArtists})` : `Przeanalizowani artyści (${totalArtists})`}
+            </span>
+          </div>
+          <GlassInput
+            size="sm"
+            material="tinted"
+            placeholder={isEn ? 'Filter artists or tracks...' : 'Filtruj artystę lub tytuł...'}
+            clearLabel={isEn ? 'Clear' : 'Wyczyść'}
+            value={analyzedFilter}
+            onValueChange={setAnalyzedFilter}
+            className="w-full bg-white/10 text-white border border-white/15"
+            inputClassName="text-white placeholder:text-white/45"
+          />
+
+          {visibleArtists.length > 0 ? (
+            <GlassAccordion variant="tiles" tempo="quick" className="w-full">
+              {visibleArtists.map((art: any) => (
+                <GlassAccordionItem
+                  key={art.name}
+                  value={art.name}
+                  className="!bg-zinc-900/80 !text-white !border-white/15 !px-4"
+                >
+                  <GlassAccordionTrigger className="!text-white !text-[14px] !py-2.5 !no-underline">
+                    <span className="flex items-center justify-between w-full pr-2 min-w-0 gap-2">
+                      <span className="truncate font-bold">{art.name}</span>
+                      <span className="text-[11px] font-semibold text-white/65 shrink-0 px-2 py-0.5 rounded-full bg-white/10">
+                        {art.count} {isEn ? 'tr.' : 'utw.'}
+                      </span>
+                    </span>
+                  </GlassAccordionTrigger>
+                  <GlassAccordionContent className="!text-white/85">
+                    <div className="flex flex-col gap-1.5 pt-1">
+                      {(art.tracks || []).map((tr: any, tIdx: number) => (
+                        <div key={tr.id || tIdx} className="flex items-center gap-2.5 p-2 rounded-xl bg-white/5 border border-white/10">
+                          <img
+                            src={`/api/thumb?id=${encodeURIComponent(tr.id)}&u=${encodeURIComponent(tr.thumb || '')}`}
+                            alt=""
+                            className="w-9 h-9 rounded-lg object-cover shrink-0 bg-white/10"
+                          />
+                          <div className="min-w-0 flex-1">
+                            <div className="text-[12.5px] font-bold text-white truncate">{tr.title}</div>
+                            <div className="text-[10.5px] text-white/60">
+                              {tr.bpm} BPM · {tr.camelot} · {tr.energy_pct}%
+                            </div>
+                          </div>
+                          <GlassButton
+                            aria-label="Play"
+                            size="sm"
+                            material="clear"
+                            className="!h-8 !w-8 !px-0 !bg-white/10 !border-white/15 !text-white shrink-0"
+                            onClick={() => {
+                              window.closeAnalysisSheet?.();
+                              window.playTrackList?.(art.tracks, tIdx);
+                            }}
+                          >
+                            <Play size={13} />
+                          </GlassButton>
+                        </div>
+                      ))}
+                    </div>
+                  </GlassAccordionContent>
+                </GlassAccordionItem>
+              ))}
+            </GlassAccordion>
+          ) : (
+            <div className="text-[12px] text-white/55">
+              {isEn ? 'No analyzed artists matching filter.' : 'Brak przeanalizowanych artystów.'}
+            </div>
+          )}
+
+          {!fQuery && filteredArtists.length > artistsLimit && (
+            <GlassButton
+              size="sm"
+              material="clear"
+              className="w-full !bg-white/10 !border-white/15 !text-white"
+              onClick={() => setArtistsLimit((c) => c + 15)}
+            >
+              {isEn
+                ? `Show 15 more (${filteredArtists.length - artistsLimit} left)`
+                : `Pokaż 15 więcej (zostało ${filteredArtists.length - artistsLimit})`}
+            </GlassButton>
+          )}
+        </GlassCard>
+
+        {/* 5. Kolejka oczekujących */}
+        <GlassCard
+          material="tinted"
+          tint={0.62}
+          blur={16}
+          className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-2.5"
+        >
+          <div className="text-[14px] font-extrabold text-white">
+            {isEn ? `Pending queue (${pending.length})` : `Kolejka do analizy (${pending.length})`}
+          </div>
+          {pending.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {pending.slice(0, pendingLimit).map((t: any, i: number) => (
+                <div key={t.id || i} className="flex items-center gap-2.5 p-2 rounded-2xl bg-white/5 border border-white/10">
+                  <span className="text-[11px] text-white/45 w-4 text-center">{i + 1}</span>
+                  <img
+                    src={`/api/thumb?id=${encodeURIComponent(t.id)}&u=${encodeURIComponent(t.thumb || '')}`}
+                    alt=""
+                    className="w-10 h-10 rounded-xl object-cover shrink-0"
+                  />
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[13px] font-bold text-white truncate">{t.title}</div>
+                    <div className="text-[11px] text-white/60 truncate">{t.artist} · {t.source || ''}</div>
+                  </div>
+                </div>
+              ))}
+              {pending.length > pendingLimit && (
+                <GlassButton size="sm" material="clear" className="w-full !bg-white/10 !border-white/15 !text-white" onClick={() => setPendingLimit((c) => c + 6)}>
+                  {isEn ? 'Show more' : `Pokaż więcej (${pending.length - pendingLimit})`}
+                </GlassButton>
+              )}
+            </div>
+          ) : (
+            <div className="text-[12px] text-white/55">
+              {isEn ? 'Queue is empty — press Start to discover tracks.' : 'Kolejka pusta — kliknij Start, aby wyszukać i analizować utwory.'}
+            </div>
+          )}
+        </GlassCard>
+
+        {/* 6. Ostatnio przeanalizowane */}
+        <GlassCard
+          material="tinted"
+          tint={0.62}
+          blur={16}
+          className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-2.5"
+        >
+          <div className="text-[14px] font-extrabold text-white">
+            {isEn ? `Recently analyzed (${recent.length})` : `Ostatnio przeanalizowane (${recent.length})`}
+          </div>
+          {recent.length > 0 ? (
+            <div className="flex flex-col gap-2">
+              {recent.slice(0, recentLimit).map((r: any, idx: number) => (
+                <div key={r.id || idx} className="flex flex-col gap-2 p-2.5 rounded-2xl bg-white/5 border border-white/10">
+                  <div className="flex items-center gap-2.5">
+                    <img
+                      src={`/api/thumb?id=${encodeURIComponent(r.id)}&u=${encodeURIComponent(r.thumb || '')}`}
+                      alt=""
+                      className="w-10 h-10 rounded-xl object-cover shrink-0"
+                    />
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[13px] font-bold text-white truncate">{r.title}</div>
+                      <div className="text-[11px] text-white/60 truncate">{r.artist} · {r.time_str || ''}</div>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[10.5px] font-bold">
+                    <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200">{r.bpm} BPM</span>
+                    <span className="px-2 py-0.5 rounded-full bg-rose-500/20 text-rose-200">{r.camelot}</span>
+                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{isEn ? 'Energy' : 'Energia'} {r.energy_pct}%</span>
+                    <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{r.loudness_db} dB</span>
+                  </div>
+                </div>
+              ))}
+              {recent.length > recentLimit && (
+                <GlassButton size="sm" material="clear" className="w-full !bg-white/10 !border-white/15 !text-white" onClick={() => setRecentLimit((c) => c + 6)}>
+                  {isEn ? 'Show more' : 'Pokaż więcej'}
+                </GlassButton>
+              )}
+            </div>
+          ) : (
+            <div className="text-[12px] text-white/55">{isEn ? 'No analyzed tracks yet.' : 'Brak przeanalizowanych utworów.'}</div>
+          )}
+        </GlassCard>
+
+        {/* 7. Rozkład BPM i Pominięte */}
+        {(bins.length > 0 || failed.length > 0) && (
+          <GlassCard
+            material="tinted"
+            tint={0.62}
+            blur={16}
+            className="w-full rounded-[26px] p-4 border border-white/15 bg-zinc-900/65 text-white shadow-xl flex flex-col gap-3"
+          >
+            {bins.length > 0 && (
+              <div>
+                <div className="text-[13px] font-bold text-white mb-2">
+                  {isEn ? 'Index BPM distribution' : 'Rozkład BPM w indeksie'}
+                </div>
+                <div className="grid grid-cols-5 gap-1.5 items-end h-20 pt-2">
+                  {bins.map((b: any) => {
+                    const maxC = Math.max(1, ...bins.map((x: any) => Number(x.count || 0)));
+                    const hPct = Math.max(10, Math.round((Number(b.count || 0) / maxC) * 100));
+                    return (
+                      <div key={b.label} className="flex flex-col items-center gap-1 h-full justify-end">
+                        <span className="text-[10px] font-bold text-white/80">{b.count}</span>
+                        <div className="w-full rounded-t-md bg-emerald-400/70" style={{ height: `${Math.max(8, Math.round(hPct * 0.52))}px` }} />
+                        <span className="text-[9.5px] text-white/55">{b.label}</span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+            {failed.length > 0 && (
+              <div className="border-t border-white/10 pt-2.5 flex flex-col gap-1.5">
+                <div className="text-[13px] font-bold text-white/90">
+                  {isEn ? `Skipped (${failed.length})` : `Pominięte (${failed.length})`}
+                </div>
+                {failed.slice(0, 5).map((f: any, idx: number) => (
+                  <div key={idx} className="flex items-center justify-between gap-2 text-[11px] text-white/65">
+                    <span className="truncate">{f.artist} - {f.title}</span>
+                    <span className="text-rose-300 shrink-0">{f.reason}</span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </GlassCard>
+        )}
+      </div>
+    </div>,
     document.body
   );
 });
@@ -574,21 +1212,21 @@ const ProfileHeaderHost = memo(function ProfileHeaderHost({ lang, setLang }: { l
               </GlassDropdownMenuItem>
             </>
           )}
+          <GlassDropdownMenuItem onSelect={() => (window as any).openAnalysisSheet?.()}>
+            {ActivityIcon}
+            <span>{isEn ? 'AI Analysis' : 'Analiza AI'}</span>
+          </GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => window.openConfigModal?.()}>
             <Settings />
             <span>{isEn ? 'Settings & API' : 'Ustawienia'}</span>
           </GlassDropdownMenuItem>
-          <GlassDropdownMenuItem onSelect={() => setLang(isEn ? 'pl' : 'en')}>
+          <GlassDropdownMenuItem onSelect={() => setLang(isEn ? 'pl' : 'en')}>\
             <Globe />
             <span>{isEn ? 'Language: English → PL' : 'Język: Polski → EN'}</span>
           </GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => (window as any).openWelcomeScreen?.()}>
             <Sparkles />
             <span>{isEn ? 'Welcome screen' : 'Ekran powitania'}</span>
-          </GlassDropdownMenuItem>
-          <GlassDropdownMenuItem onSelect={() => window.openAnalysisSheet?.()}>
-            <svg viewBox="0 0 24 24" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
-            <span>{isEn ? 'AI Analysis' : 'Analiza AI'}</span>
           </GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => window.openLogsModal?.()}>
             <FileText />
@@ -815,7 +1453,7 @@ function SwitchHost({ initial = false, label = '', onChange, registerSetter }: a
   return (
     <div className="flex items-center justify-between gap-3 w-full">
       {label ? <span className="text-[13px] font-semibold text-white">{label}</span> : null}
-      <Switch checked={checked} onCheckedChange={handleToggle} />
+      <Switch checked={checked} onChange={handleToggle} label="" />
     </div>
   );
 }
@@ -962,7 +1600,8 @@ function LiquidGlassShell() {
             onChange: async (nextVal: boolean) => {
               window.__lastAnContinuous = nextVal;
               await fetch('/api/worker-config', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ continuous: nextVal }) });
-              if (nextVal) await fetch('/api/discover-now', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+              if (nextVal) await fetch('/api/worker/start', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
+              else await fetch('/api/worker/stop', { method: 'POST', headers: {'Content-Type':'application/json'}, body: '{}' });
               window.showToast(nextVal ? (en ? 'Continuous analysis enabled' : 'Włączono analizę ciągłą') : (en ? 'Continuous analysis disabled' : 'Wyłączono analizę ciągłą'));
             }
           });
@@ -1047,15 +1686,6 @@ function LiquidGlassShell() {
         );
       }
 
-      if (isOpen('an-sheet')) {
-        replaceBtn('an-back', '#btn-close-an',
-          <GlassButton aria-label={en ? 'Back' : 'Wróć'} size="sm" material="tinted" className="bg-zinc-900/75 text-white !min-h-9 !min-w-9 !h-9 !w-9 !p-0" onClick={() => (document.getElementById('btn-close-an') as HTMLElement | null)?.click()}><ArrowLeft size={16} /></GlassButton>
-        );
-        replaceBtn('an-ref', '#btn-refresh-an',
-          <GlassButton size="sm" material="tinted" className="bg-zinc-900/75 text-white !h-8 !px-3 text-xs" icon={<RefreshCw size={13} />} onClick={() => (document.getElementById('btn-refresh-an') as HTMLElement | null)?.click()}>{en ? 'Refresh' : 'Odśwież'}</GlassButton>
-        );
-      }
-
       if (isOpen('config-modal')) {
         add('cfg-actions', '#config-modal .modal-actions',
           <GlassButtonGroup aria-label="Settings" size="sm" material="tinted" className="bg-zinc-900/85 text-white">
@@ -1118,6 +1748,7 @@ function LiquidGlassShell() {
   return (
     <>
       <WelcomeScreenHost lang={lang} setLang={setLang} />
+      <AnalysisSheetHost lang={lang} />
       <HomeMoodsHost lang={lang} />
       <MainTabsHost view={view} onChange={handleMainTabChange} lang={lang} />
       <BackHeaderHost lang={lang} />
