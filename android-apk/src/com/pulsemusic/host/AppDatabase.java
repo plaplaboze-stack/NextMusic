@@ -30,6 +30,7 @@ public class AppDatabase extends SQLiteOpenHelper {
         getWritableDatabase().execSQL("CREATE INDEX IF NOT EXISTS idx_crowd_src ON crowd_links(source_id)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS track_crowd_tags (video_id TEXT PRIMARY KEY, tags TEXT DEFAULT '', similar_artists TEXT DEFAULT '', ts INTEGER NOT NULL)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS custom_playlists (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, privacy TEXT DEFAULT 'private', yt_id TEXT, tracks_json TEXT NOT NULL, ts INTEGER NOT NULL)");
+        getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS artist_coplay (artist_a TEXT NOT NULL, artist_b TEXT NOT NULL, weight REAL DEFAULT 1.0, ts INTEGER NOT NULL, PRIMARY KEY (artist_a, artist_b))");
         try { getWritableDatabase().execSQL("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''"); } catch (Throwable ignored) {}
         importInitialSnapshotIfEmpty();
     }
@@ -165,6 +166,7 @@ public class AppDatabase extends SQLiteOpenHelper {
             );
         }
         updateClusterWeightsFromEvent(vid, evType);
+        if (("play_start".equals(evType) || "manual_play".equals(evType)) && !artist.isEmpty()) recordArtistCoplay(artist, now);
         return evType;
     }
 
@@ -828,6 +830,67 @@ public class AppDatabase extends SQLiteOpenHelper {
             c.close();
         } catch (Throwable ignored) {}
         return map;
+    }
+
+
+    public synchronized List<String[]> getCircularTimeEvents(int curHour) {
+        List<String[]> list = new ArrayList<>();
+        try {
+            Cursor c = getReadableDatabase().rawQuery(
+                "SELECT video_id, weight, hour FROM events WHERE video_id != '' AND event_type != 'skip_mood' AND weight != 0 ORDER BY id DESC LIMIT 120",
+                null
+            );
+            while (c.moveToNext()) {
+                int h = c.getInt(2);
+                int diff = Math.min(Math.abs(h - curHour), 24 - Math.abs(h - curHour));
+                double g = Math.exp(-(diff * diff) / (2.0 * 2.5 * 2.5));
+                if (g >= 0.12) {
+                    list.add(new String[]{c.getString(0), String.valueOf(c.getDouble(1) * g)});
+                }
+            }
+            c.close();
+        } catch (Throwable ignored) {}
+        return list;
+    }
+
+    private void recordArtistCoplay(String artist, long now) {
+        String ak = artist == null ? "" : artist.toLowerCase().trim();
+        if (ak.isEmpty() || "nieznany".equals(ak)) return;
+        try {
+            SQLiteDatabase db = getWritableDatabase();
+            Cursor c = db.rawQuery(
+                "SELECT lower(artist) FROM events WHERE event_type IN ('play_start','manual_play','complete') AND ts >= ? AND artist != '' AND lower(artist) != ? ORDER BY id DESC LIMIT 1",
+                new String[]{String.valueOf(now - 2700L), ak}
+            );
+            if (c.moveToFirst()) {
+                String pk = c.getString(0).trim();
+                if (!pk.isEmpty() && !"nieznany".equals(pk) && !pk.equals(ak)) {
+                    db.execSQL("INSERT INTO artist_coplay (artist_a, artist_b, weight, ts) VALUES (?, ?, 1.0, ?) ON CONFLICT(artist_a, artist_b) DO UPDATE SET weight = MIN(20.0, artist_coplay.weight + 1.0), ts = excluded.ts", new Object[]{ak, pk, now});
+                    db.execSQL("INSERT INTO artist_coplay (artist_a, artist_b, weight, ts) VALUES (?, ?, 1.0, ?) ON CONFLICT(artist_a, artist_b) DO UPDATE SET weight = MIN(20.0, artist_coplay.weight + 1.0), ts = excluded.ts", new Object[]{pk, ak, now});
+                }
+            }
+            c.close();
+        } catch (Throwable ignored) {}
+    }
+
+    public synchronized Map<String, Float> getCoplayArtists(List<String> recentArtists) {
+        Map<String, Float> out = new HashMap<>();
+        if (recentArtists == null || recentArtists.isEmpty()) return out;
+        try {
+            StringBuilder sb = new StringBuilder();
+            List<String> args = new ArrayList<>();
+            for (int i = 0; i < Math.min(4, recentArtists.size()); i++) {
+                String a = recentArtists.get(i).toLowerCase().trim();
+                if (a.isEmpty()) continue;
+                if (sb.length() > 0) sb.append(",");
+                sb.append("?"); args.add(a);
+            }
+            if (args.isEmpty()) return out;
+            Cursor c = getReadableDatabase().rawQuery("SELECT artist_b, MAX(weight) FROM artist_coplay WHERE artist_a IN (" + sb.toString() + ") GROUP BY artist_b", args.toArray(new String[0]));
+            while (c.moveToNext()) out.put(c.getString(0), Math.min(1.0f, (float) c.getDouble(1) * 0.16f));
+            c.close();
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     private int scalarInt(String sql) {

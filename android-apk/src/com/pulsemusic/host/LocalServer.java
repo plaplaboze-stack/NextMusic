@@ -92,6 +92,8 @@ public class LocalServer {
                 else if ("/api/local-file".equals(path)) serveLocalAudioFile(os, qs.getOrDefault("path", ""), hdrs.get("range"));
                 else if ("/api/reload-index".equals(path)) sendJson(os, new JSONObject().put("ok", engine.load()).put("index_tracks", engine.n));
                 else if ("/api/playlists/custom".equals(path)) sendJson(os, new JSONObject().put("playlists", db.getCustomPlaylists()));
+                else if ("/api/analyzed-artists".equals(path)) sendJson(os, getAnalyzedArtistsPayload());
+                else if ("/api/artists/search".equals(path)) sendJson(os, searchArtistsPayload(qs.getOrDefault("q", "")));
                 else if ("/api/index/search".equals(path)) {
                     String q = qs.getOrDefault("q", "").trim().toLowerCase();
                     JSONArray arr = new JSONArray();
@@ -127,11 +129,13 @@ public class LocalServer {
                         if (worker.q.size() < 2) new Thread(() -> worker.smartDiscover(tr, null)).start();
                     }
                     sendJson(os, new JSONObject().put("ok", true).put("stats", db.getStats(engine, worker)));
-                } else if ("/api/recommend".equals(path)) sendJson(os, engine.recommendPro(payload, db));
+                } else if ("/api/recommend".equals(path)) sendJson(os, recommendWithOnlineFallback(payload));
                 else if ("/api/seeds".equals(path)) sendJson(os, new JSONObject().put("ok", true).put("total_tracks", db.saveSeeds(payload)));
                 else if ("/api/worker-config".equals(path)) { worker.updateConfig(payload); sendJson(os, new JSONObject().put("ok", true).put("stats", db.getStats(engine, worker))); }
                 else if ("/api/discover-now".equals(path)) { Integer c = payload.has("count") ? payload.optInt("count") : null; sendJson(os, new JSONObject().put("ok", true).put("queued", worker.smartDiscover(payload.optJSONObject("seed"), c)).put("stats", db.getStats(engine, worker))); }
                 else if ("/api/worker/flush".equals(path)) { engine.buildTasteClusters(); engine.persist(); sendJson(os, new JSONObject().put("ok", true).put("clusters", engine.clusters.size())); }
+                else if ("/api/worker/start".equals(path)) { worker.startWorker(); sendJson(os, new JSONObject().put("ok", true).put("stats", db.getStats(engine, worker))); }
+                else if ("/api/worker/stop".equals(path)) { worker.stopWorker(); sendJson(os, new JSONObject().put("ok", true).put("stats", db.getStats(engine, worker))); }
                 else if ("/api/logs/clear".equals(path)) { LogBus.clear(); sendJson(os, new JSONObject().put("ok", true)); }
                 else if ("/api/translate".equals(path)) sendJson(os, new JSONObject().put("translated", YtmClient.translateLines(payload.optJSONArray("lines"), payload.optString("target", "pl"))));
                 else if ("/api/artist/analyze-all".equals(path)) { String an = payload.optString("name"), bid = payload.optString("browse_id"); new Thread(() -> worker.crawlFullArtist(an, bid)).start(); sendJson(os, new JSONObject().put("ok", true)); }
@@ -152,6 +156,93 @@ public class LocalServer {
             }
             sock.close();
         } catch (Throwable ignored) { try { sock.close(); } catch (Throwable ignored2) {} }
+    }
+
+
+    private JSONObject getAnalyzedArtistsPayload() {
+        JSONObject out = new JSONObject();
+        try {
+            Map<String, List<JSONObject>> grouped = new LinkedHashMap<>();
+            Map<String, String> displayNames = new HashMap<>();
+            if (engine.ready) synchronized (engine) {
+                for (int i = engine.n - 1; i >= 0; i--) {
+                    JSONObject m = engine.metaList.get(i);
+                    String artRaw = m.optString("artist", "").trim();
+                    if (artRaw.isEmpty()) artRaw = "Nieznany";
+                    String key = artRaw.toLowerCase();
+                    displayNames.putIfAbsent(key, artRaw);
+                    List<JSONObject> list = grouped.get(key);
+                    if (list == null) { list = new ArrayList<>(); grouped.put(key, list); }
+                    String vid = m.optString("id");
+                    list.add(new JSONObject()
+                        .put("id", vid)
+                        .put("title", m.optString("title"))
+                        .put("artist", displayNames.get(key))
+                        .put("thumb", engine.getThumb(vid))
+                        .put("fallbackThumb", "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg")
+                        .put("bpm", Math.round(engine.bpm[i]))
+                        .put("camelot", engine.camelot[i])
+                        .put("energy_pct", Math.round(engine.energy[i] * 100f)));
+                }
+            }
+            List<Map.Entry<String, List<JSONObject>>> entries = new ArrayList<>(grouped.entrySet());
+            entries.sort((a, b) -> {
+                int cmp = Integer.compare(b.getValue().size(), a.getValue().size());
+                return cmp != 0 ? cmp : displayNames.get(a.getKey()).compareToIgnoreCase(displayNames.get(b.getKey()));
+            });
+            JSONArray arr = new JSONArray();
+            for (Map.Entry<String, List<JSONObject>> e : entries) {
+                JSONArray trs = new JSONArray();
+                for (JSONObject t : e.getValue()) trs.put(t);
+                arr.put(new JSONObject()
+                    .put("name", displayNames.get(e.getKey()))
+                    .put("count", trs.length())
+                    .put("tracks", trs));
+            }
+            out.put("total_artists", arr.length()).put("total_tracks", engine.ready ? engine.n : 0).put("artists", arr);
+        } catch (Throwable ignored) {}
+        return out;
+    }
+
+    private JSONObject searchArtistsPayload(String q) {
+        JSONObject out = new JSONObject();
+        try {
+            String query = q == null ? "" : q.trim();
+            JSONArray arr = new JSONArray();
+            if (!query.isEmpty()) {
+                Map<String, Integer> localCnt = new HashMap<>();
+                if (engine.ready) synchronized (engine) {
+                    for (int i = 0; i < engine.n; i++) {
+                        String ak = engine.metaList.get(i).optString("artist", "").toLowerCase().trim();
+                        if (!ak.isEmpty()) localCnt.put(ak, localCnt.getOrDefault(ak, 0) + 1);
+                    }
+                }
+                Map<String, JSONObject> found = new LinkedHashMap<>();
+                JSONArray songs = YtmClient.searchYtm(query, engine).optJSONArray("songs");
+                if (songs != null) {
+                    for (int i = 0; i < songs.length(); i++) {
+                        JSONObject s = songs.optJSONObject(i);
+                        if (s == null) continue;
+                        String an = s.optString("artist", "").trim();
+                        if (an.isEmpty() || "Nieznany".equalsIgnoreCase(an)) continue;
+                        String ak = an.toLowerCase();
+                        if (!found.containsKey(ak)) {
+                            found.put(ak, new JSONObject()
+                                .put("name", an)
+                                .put("thumb", s.optString("thumb", ""))
+                                .put("indexed_count", localCnt.getOrDefault(ak, 0)));
+                        }
+                    }
+                }
+                String qk = query.toLowerCase();
+                if (!found.containsKey(qk)) {
+                    arr.put(new JSONObject().put("name", query).put("thumb", "").put("indexed_count", localCnt.getOrDefault(qk, 0)));
+                }
+                for (JSONObject o : found.values()) arr.put(o);
+            }
+            out.put("artists", arr);
+        } catch (Throwable ignored) {}
+        return out;
     }
 
     private JSONObject recommendWithOnlineFallback(JSONObject payload) {

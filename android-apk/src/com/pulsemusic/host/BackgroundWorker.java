@@ -9,7 +9,7 @@ import org.json.JSONObject;
 import java.io.*;
 import java.text.SimpleDateFormat;
 import java.util.*;
-import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.*;
 
 public class BackgroundWorker {
     private final Context ctx; private final VectorEngine eng; private final AppDatabase db; private final File cfgFile;
@@ -20,7 +20,7 @@ public class BackgroundWorker {
     private final Map<String, JSONObject> artistProgress = new LinkedHashMap<>();
     public volatile int processedCount = 0; private int unsaved = 0;
     public volatile String currentTrack = "", currentStage = "", pausedReason = "", lastAdded = "";
-    public volatile boolean active = false, continuous = false;
+    public volatile boolean active = false, continuous = false, pausedByUser = false;
     public volatile int minBatteryPct = 20, batchSize = 5;
     public volatile String lastFmApiKey = "", communityUrl = "";
     private final Set<String> crowdEnriched = Collections.synchronizedSet(new HashSet<>());
@@ -39,14 +39,14 @@ public class BackgroundWorker {
             ByteArrayOutputStream bos = new ByteArrayOutputStream(); FileInputStream fis = new FileInputStream(cfgFile);
             byte[] buf = new byte[4096]; int r; while ((r = fis.read(buf)) != -1) bos.write(buf, 0, r); fis.close();
             JSONObject o = new JSONObject(bos.toString("UTF-8"));
-            minBatteryPct = o.optInt("min_battery_pct", 20); batchSize = o.optInt("batch_size", 5); continuous = o.optBoolean("continuous", false);
+            minBatteryPct = o.optInt("min_battery_pct", 20); batchSize = o.optInt("batch_size", 5); continuous = o.optBoolean("continuous", false); pausedByUser = o.optBoolean("paused_by_user", false);
             lastFmApiKey = o.optString("lastfm_api_key", ""); communityUrl = o.optString("community_url", "");
         } catch (Throwable ignored) {}
     }
 
     private void saveConfig() {
         try {
-            JSONObject o = new JSONObject().put("min_battery_pct", minBatteryPct).put("batch_size", batchSize).put("continuous", continuous).put("lastfm_api_key", lastFmApiKey).put("community_url", communityUrl);
+            JSONObject o = new JSONObject().put("min_battery_pct", minBatteryPct).put("batch_size", batchSize).put("continuous", continuous).put("paused_by_user", pausedByUser).put("lastfm_api_key", lastFmApiKey).put("community_url", communityUrl);
             FileOutputStream fos = new FileOutputStream(cfgFile); fos.write(o.toString().getBytes("UTF-8")); fos.close();
         } catch (Throwable ignored) {}
     }
@@ -54,10 +54,31 @@ public class BackgroundWorker {
     public void updateConfig(JSONObject p) {
         if (p.has("min_battery_pct") && !p.isNull("min_battery_pct")) { minBatteryPct = Math.max(0, Math.min(80, p.optInt("min_battery_pct"))); saveConfig(); LogBus.add("WORKER", "Prog baterii: " + minBatteryPct + "%"); }
         if (p.has("batch_size") && !p.isNull("batch_size")) { batchSize = Math.max(1, Math.min(20, p.optInt("batch_size"))); saveConfig(); LogBus.add("WORKER", "Rozmiar paczki: " + batchSize); }
-        if (p.has("continuous") && !p.isNull("continuous")) { continuous = p.optBoolean("continuous"); saveConfig(); LogBus.add("WORKER", "Analiza ciagla: " + continuous); }
+        if (p.has("continuous") && !p.isNull("continuous")) { continuous = p.optBoolean("continuous"); pausedByUser = !continuous; saveConfig(); LogBus.add("WORKER", "Analiza ciagla: " + continuous); if (continuous && q.isEmpty() && checkBatteryAllowed()) new Thread(() -> smartDiscover(null, batchSize), "ContStart").start(); }
         if (p.has("lastfm_api_key")) { lastFmApiKey = p.optString("lastfm_api_key", "").trim(); saveConfig(); }
         if (p.has("community_url")) { communityUrl = p.optString("community_url", "").trim(); saveConfig(); }
         checkBatteryAllowed();
+    }
+
+    public void startWorker() {
+        pausedByUser = false;
+        continuous = true;
+        saveConfig();
+        checkBatteryAllowed();
+        LogBus.add("WORKER", "Analiza uruchomiona (Start)");
+        if (q.isEmpty() && checkBatteryAllowed()) {
+            new Thread(() -> smartDiscover(null, batchSize), "WorkerStart").start();
+        }
+    }
+
+    public void stopWorker() {
+        pausedByUser = true;
+        continuous = false;
+        active = false;
+        currentTrack = "";
+        currentStage = "Zatrzymano";
+        saveConfig();
+        LogBus.add("WORKER", "Analiza zatrzymana (Stop)");
     }
 
     public int getBatteryPct() {
@@ -121,24 +142,91 @@ public class BackgroundWorker {
     public int smartDiscover(JSONObject seedTrack, Integer customCount) {
         int target = customCount != null ? customCount : batchSize;
         if (!checkBatteryAllowed()) return 0;
-        JSONObject ctxDb = db.getTasteContext(); Set<String> banned = new HashSet<>();
-        JSONArray bArr = ctxDb.optJSONArray("banned_artists"); if (bArr != null) for (int i = 0; i < bArr.length(); i++) banned.add(bArr.optString(i));
-        List<JSONObject> seeds = new ArrayList<>();
-        if (seedTrack != null && !seedTrack.optString("id").isEmpty()) seeds.add(seedTrack);
-        JSONArray top = ctxDb.optJSONArray("top_tracks");
-        if (top != null) for (int i = 0; i < top.length(); i++) { JSONObject o = top.optJSONObject(i); if (o != null) seeds.add(o); }
+        JSONObject ctxDb = db.getTasteContext();
+        Set<String> banned = new HashSet<>();
+        JSONArray bArr = ctxDb.optJSONArray("banned_artists");
+        if (bArr != null) for (int i = 0; i < bArr.length(); i++) banned.add(bArr.optString(i).toLowerCase());
 
-        int added = 0;
-        for (int i = 0; i < Math.min(3, seeds.size()) && added < target; i++) {
-            JSONObject sd = seeds.get(i); String svid = sd.optString("id", sd.optString("video_id"));
-            List<JSONObject> wp = YtmClient.getWatchPlaylist(svid, 20); Collections.shuffle(wp);
-            for (JSONObject item : wp) {
-                String vid = item.optString("id"), art = item.optString("artist", "Nieznany").toLowerCase();
-                if (eng.idToIdx.containsKey(vid) || seenIds.contains(vid) || banned.contains(art)) continue;
-                try { String t = sd.optString("title", ""); item.put("_parent_id", svid).put("_source_tag", "z: " + t.substring(0, Math.min(14, t.length()))); } catch (Throwable ignored) {}
-                enqueue(item); added++; if (added >= target) break;
+        List<JSONObject> seeds = new ArrayList<>();
+        Set<String> seedSeen = new HashSet<>();
+        if (seedTrack != null && !seedTrack.optString("id").isEmpty()) {
+            seeds.add(seedTrack);
+            seedSeen.add(seedTrack.optString("id"));
+        }
+
+        List<JSONObject> poolSeeds = new ArrayList<>();
+        try {
+            for (String[] re : db.getRecentEventsForRec()) {
+                if (re[0] != null && !re[0].isEmpty() && !re[1].startsWith("skip_")) {
+                    Integer ix = eng.idToIdx.get(re[0]);
+                    if (ix != null) poolSeeds.add(eng.metaList.get(ix));
+                }
+            }
+        } catch (Throwable ignored) {}
+
+        JSONArray top = ctxDb.optJSONArray("top_tracks");
+        if (top != null) for (int i = 0; i < top.length(); i++) {
+            JSONObject o = top.optJSONObject(i);
+            if (o != null) poolSeeds.add(o);
+        }
+
+        if (eng.ready && eng.n > 0) {
+            synchronized (eng) {
+                Random rnd = new Random();
+                for (int k = 0; k < Math.min(10, eng.n); k++) {
+                    poolSeeds.add(eng.metaList.get(rnd.nextInt(eng.n)));
+                }
             }
         }
+
+        Collections.shuffle(poolSeeds);
+        for (JSONObject o : poolSeeds) {
+            String id = o.optString("id", o.optString("video_id", ""));
+            if (!id.isEmpty() && seedSeen.add(id)) seeds.add(o);
+        }
+
+        int added = 0;
+        for (int i = 0; i < Math.min(12, seeds.size()) && added < target; i++) {
+            JSONObject sd = seeds.get(i);
+            String svid = sd.optString("id", sd.optString("video_id"));
+            List<JSONObject> wp = YtmClient.getWatchPlaylist(svid, 20);
+            Collections.shuffle(wp);
+            for (JSONObject item : wp) {
+                String vid = item.optString("id"), art = item.optString("artist", "Nieznany").toLowerCase();
+                if (vid.isEmpty() || eng.idToIdx.containsKey(vid) || seenIds.contains(vid) || banned.contains(art)) continue;
+                try {
+                    String t = sd.optString("title", "");
+                    item.put("_parent_id", svid).put("_source_tag", "z: " + t.substring(0, Math.min(14, t.length())));
+                } catch (Throwable ignored) {}
+                enqueue(item);
+                added++;
+                if (added >= target) break;
+            }
+        }
+
+        // Gdy radio dla ziarna ma już wszystko w indeksie, spróbuj przez panel artysty
+        if (added < target && !seeds.isEmpty()) {
+            for (int i = 0; i < Math.min(3, seeds.size()) && added < target; i++) {
+                String artName = seeds.get(i).optString("artist", "").trim();
+                if (artName.isEmpty() || "Nieznany".equalsIgnoreCase(artName) || banned.contains(artName.toLowerCase())) continue;
+                try {
+                    JSONObject panel = YtmClient.getArtistPanel(artName, "", db, eng);
+                    JSONArray songs = panel.optJSONArray("songs");
+                    if (songs != null) {
+                        for (int j = 0; j < songs.length() && added < target; j++) {
+                            JSONObject item = songs.optJSONObject(j);
+                            if (item == null) continue;
+                            String vid = item.optString("id");
+                            if (vid.isEmpty() || eng.idToIdx.containsKey(vid) || seenIds.contains(vid)) continue;
+                            item.put("_source_tag", "art: " + artName.substring(0, Math.min(12, artName.length())));
+                            enqueue(item);
+                            added++;
+                        }
+                    }
+                } catch (Throwable ignored) {}
+            }
+        }
+
         if (added > 0) LogBus.add("WORKER", "Odkryto +" + added + " nowych (kolejka=" + q.size() + ")");
         return added;
     }
@@ -146,15 +234,36 @@ public class BackgroundWorker {
     private void loop() {
         while (true) {
             try {
-                JSONObject tr = q.take(); String vid = tr.optString("id", tr.optString("video_id"));
-                synchronized (pendingSnap) { for (int i = 0; i < pendingSnap.size(); i++) if (vid.equals(pendingSnap.get(i).optString("id"))) { pendingSnap.remove(i); break; } }
+                JSONObject tr = q.poll(3, TimeUnit.SECONDS);
+                if (tr == null) {
+                    if (continuous && checkBatteryAllowed() && eng.n < 2500) {
+                        int added = smartDiscover(null, batchSize);
+                        if (added == 0) Thread.sleep(6000);
+                    } else {
+                        active = false; currentTrack = ""; currentStage = "";
+                        if (unsaved > 0) { eng.persist(); unsaved = 0; }
+                    }
+                    continue;
+                }
+                String vid = tr.optString("id", tr.optString("video_id"));
+                synchronized (pendingSnap) {
+                    for (int i = 0; i < pendingSnap.size(); i++)
+                        if (vid.equals(pendingSnap.get(i).optString("id"))) { pendingSnap.remove(i); break; }
+                }
                 db.queueDb("del", vid, null);
                 active = true; currentTrack = tr.optString("artist") + " - " + tr.optString("title"); currentStage = "Oczekiwanie...";
                 boolean lp = false;
-                while (!checkBatteryAllowed()) { currentStage = pausedReason; if (!lp) { LogBus.add("WORKER", pausedReason); lp = true; } Thread.sleep(5000); }
+                while (!checkBatteryAllowed()) {
+                    currentStage = pausedReason;
+                    if (!lp) { LogBus.add("WORKER", pausedReason); lp = true; }
+                    Thread.sleep(5000);
+                }
                 processOne(tr);
                 String ak = tr.optString("_from_full_artist", "");
-                if (!ak.isEmpty()) synchronized (artistProgress) { JSONObject pr = artistProgress.get(ak); if (pr != null) try { pr.put("done", pr.optInt("done") + 1); } catch (Throwable ignored) {} }
+                if (!ak.isEmpty()) synchronized (artistProgress) {
+                    JSONObject pr = artistProgress.get(ak);
+                    if (pr != null) try { pr.put("done", pr.optInt("done") + 1); } catch (Throwable ignored) {}
+                }
                 if (q.isEmpty()) {
                     if (continuous && checkBatteryAllowed() && eng.n < 2500 && smartDiscover(null, batchSize) > 0) continue;
                     active = false; currentTrack = ""; currentStage = "";

@@ -372,25 +372,27 @@
   if (window.__pulseBatteryAddon) return;
   window.__pulseBatteryAddon = true;
 
-  let minBatt = Number(localStorage.getItem('pm_min_batt') ?? 20);
   let battPct = null;
   let battCharging = false;
 
   let lastFmKey = localStorage.getItem('pm_lastfm_key') || '';
   let communityUrl = localStorage.getItem('pm_comm_url') || '';
 
-  async function pushWorkerConfig() {
+  async function pushWorkerConfig(sendBattLimit = false) {
     try {
+      const payload = {
+        battery_pct: battPct,
+        charging: battCharging,
+        lastfm_api_key: lastFmKey,
+        community_url: communityUrl
+      };
+      if (sendBattLimit && localStorage.getItem('pm_min_batt') !== null) {
+        payload.min_battery_pct = Number(localStorage.getItem('pm_min_batt'));
+      }
       await fetch('/api/worker-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          battery_pct: battPct,
-          charging: battCharging,
-          min_battery_pct: minBatt,
-          lastfm_api_key: lastFmKey,
-          community_url: communityUrl
-        })
+        body: JSON.stringify(payload)
       });
     } catch {}
   }
@@ -1900,291 +1902,27 @@
   if (window.__pulseAnalysisCenterV2) return;
   window.__pulseAnalysisCenterV2 = true;
 
-  const st = document.createElement('style');
-  st.textContent = `
-    .an-sheet{position:fixed;inset:0;z-index:140;padding-top:env(safe-area-inset-top);background:#08080c;display:none;flex-direction:column;overflow:hidden}
-    .an-sheet.open{display:flex}
-    .an-scroll{flex:1;overflow-y:auto;padding:14px 16px 46px;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:14px}
-    .an-card{border-radius:20px;padding:15px}
-    .an-pills{display:flex;gap:6px;flex-wrap:wrap;margin-top:6px}
-    .an-tag{font-size:11px;font-weight:700;padding:3px 9px;border-radius:999px;background:rgba(255,255,255,0.09);color:#e4e4e7}
-    .an-tag.accent{background:rgba(255,46,76,0.22);color:#ff8a9b}
-    .an-tag.green{background:rgba(29,185,84,0.20);color:#74f29e}
-    .an-row{display:flex;align-items:center;gap:10px;padding:9px 10px;border-radius:14px;background:rgba(255,255,255,0.05)}
-    .an-row img{width:44px;height:44px;border-radius:10px;object-fit:cover;flex-shrink:0}
-  `;
-  document.head.appendChild(st);
-
-  let anData = null;
-  let pendingLimit = 4;
-  let analyzedLimit = 4;
-  let anPoll = null;
-
-  function buildBpmHistogramSvg(bins) {
-    if (!bins || !bins.length) return '<div style="font-size:12px;color:var(--ios27-text-secondary)">Brak danych indeksu.</div>';
-    const maxC = Math.max(1, ...bins.map(b => b.count));
-    const W = 300, H = 110, padB = 22, plotH = H - padB - 14;
-    const step = W / bins.length, barW = 34;
-    return `
-      <svg viewBox="0 0 ${W} ${H}" style="width:100%;height:auto">
-        <defs>
-          <linearGradient id="bpmGrad" x1="0" y1="0" x2="0" y2="1">
-            <stop offset="0%" stop-color="#ff4762"/>
-            <stop offset="100%" stop-color="rgba(255,46,76,0.2)"/>
-          </linearGradient>
-        </defs>
-        ${bins.map((b, i) => {
-          const x = step * i + step / 2;
-          const h = (b.count / maxC) * plotH;
-          const y = 14 + plotH - h;
-          return `
-            <rect x="${(x - barW/2).toFixed(1)}" y="${y.toFixed(1)}" width="${barW}" height="${Math.max(3, h).toFixed(1)}" rx="6" fill="url(#bpmGrad)"/>
-            <text x="${x.toFixed(1)}" y="${(y - 4).toFixed(1)}" text-anchor="middle" fill="#e4e4e7" font-size="9.5" font-weight="700">${b.count}</text>
-            <text x="${x.toFixed(1)}" y="${H - 4}" text-anchor="middle" fill="#a1a1aa" font-size="9.5" font-weight="600">${escapeHtml(b.label)}</text>
-          `;
-        }).join('')}
-      </svg>`;
-  }
-
-  function ensureAnalysisSheet() {
-    if (document.getElementById('an-sheet')) return;
-    const sh = document.createElement('div');
-    sh.id = 'an-sheet';
-    sh.className = 'an-sheet';
-    sh.innerHTML = `
-      <div class="ios27-toolbar-uniform" style="justify-content:space-between">
-        <button class="icon-circle-btn ios27-pill" id="btn-close-an" aria-label="Wróć">
-          <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor"><path d="M15.41 7.41L14 6l-6 6 6 6 1.41-1.41L10.83 12z"/></svg>
-        </button>
-        <span style="font-size:15px;font-weight:800">Analiza AI</span>
-        <button class="mini-btn ios27-pill" id="btn-refresh-an">Odśwież</button>
-      </div>
-      <div class="an-scroll" id="an-scroll"></div>`;
-    document.body.appendChild(sh);
-    document.getElementById('btn-close-an').onclick = closeAnalysisSheet;
-    document.getElementById('btn-refresh-an').onclick = () => loadAnalysisDetails(true);
-  }
-
-  async function loadAnalysisDetails(force = false) {
-    const sc = document.getElementById('an-scroll');
-    if (!force && document.querySelector('#an-sheet .ios27-slider.dragging')) return;
-    if (!anData && sc) {
-      sc.innerHTML = '<div class="ios27-glass an-card" style="text-align:center;padding:24px;color:var(--ios27-text-secondary)">Ładowanie danych analizy z serwera...</div>';
+  function ensureAnHost() {
+    let sh = document.getElementById('an-sheet');
+    if (!sh) {
+      sh = document.createElement('div');
+      sh.id = 'an-sheet';
+      sh.style.display = 'none';
+      document.body.appendChild(sh);
     }
-    try {
-      const r = await fetch('/api/analysis-details');
-      const txt = await r.text();
-      let parsed = null;
-      try { parsed = JSON.parse(txt); } catch {}
-      if (!r.ok || !parsed || parsed.error) {
-        if (sc) sc.innerHTML = `<div class="ios27-glass an-card"><div style="color:#ff8a9b;font-weight:700">Błąd /api/analysis-details (HTTP ${r.status})</div><div style="font-size:12px;color:var(--ios27-text-secondary);margin-top:6px">${escapeHtml(parsed?.error || txt.slice(0, 200))}</div></div>`;
-        return;
-      }
-      anData = parsed;
-      renderAnalysisSheet();
-    } catch (e) {
-      if (sc) sc.innerHTML = `<div class="ios27-glass an-card"><div style="color:#ff8a9b;font-weight:700">Brak połączenia z serwerem</div><div style="font-size:12px;color:var(--ios27-text-secondary);margin-top:6px">${escapeHtml(String(e))}</div></div>`;
-    }
-  }
-
-  function renderAnalysisSheet() {
-    const sc = document.getElementById('an-scroll');
-    if (!sc || !anData) return;
-    try {
-      const s = anData.status || {};
-      const ov = anData.overview || {};
-      const pending = anData.pending || [];
-      const recent = anData.recent_analyzed || [];
-      const failed = anData.failed || [];
-      const favs = anData.favorite_candidates || [];
-
-      const dotCls = s.paused_reason ? 'status-dot paused' : 'status-dot';
-      const nowTitle = s.paused_reason
-        ? s.paused_reason
-        : (s.active ? s.current_track : 'Oczekiwanie na nowe utwory (idle)');
-
-      sc.innerHTML = `
-        <div class="ios27-glass an-card">
-          <div style="font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--ios27-text-secondary);font-weight:700">Co teraz analizuje</div>
-          <div style="font-size:15px;font-weight:800;margin-top:6px"><span class="${dotCls}"></span>${escapeHtml(nowTitle)}</div>
-          ${s.current_stage ? `<div style="font-size:12px;color:#ff8a9b;margin-top:4px">${escapeHtml(s.current_stage)}</div>` : ''}
-          <div class="an-pills">
-            <span class="an-tag ${s.onnx_active ? 'green' : ''}">${s.onnx_active ? 'Silnik ONNX (MERT-330M + MERIT)' : 'Tryb lekki (BPM + sąsiad)'}</span>
-            <span class="an-tag">W indeksie: ${s.total_index || 0}</span>
-            <span class="an-tag">W sesji: +${s.processed_session || 0}</span>
-            <span class="an-tag">Bateria: ${s.battery_pct !== null && s.battery_pct !== undefined ? s.battery_pct + '%' : '—'}${s.battery_charging ? ' (ładuje)' : ''}</span>
-          </div>
-          <div style="display:flex;gap:8px;margin-top:12px;flex-wrap:wrap">
-            <button class="btn btn-accent" id="an-btn-batch" style="padding:8px 13px">Analizuj paczkę (+${s.batch_size || 5})</button>
-            <button class="btn ios27-pill btn-ghost" id="an-btn-flush" style="padding:8px 13px">Zapisz indeks i klastry</button>
-          </div>
-        </div>
-
-        <div class="ios27-glass an-card" style="display:grid;gap:14px">
-          <div>
-            <div class="slider-row-head"><span>Ile utworów dobierać w paczce</span><span class="slider-val-badge" id="an-lbl-batch">${s.batch_size || 5} utw.</span></div>
-            <div id="an-sl-batch"></div>
-          </div>
-          <div>
-            <div class="slider-row-head"><span>Próg baterii (nie analizuj poniżej)</span><span class="slider-val-badge" id="an-lbl-batt">${s.min_battery_pct === 0 ? 'Wył.' : (s.min_battery_pct ?? 20) + '%'}</span></div>
-            <div id="an-sl-batt"></div>
-          </div>
-        </div>
-
-        <div class="ios27-glass an-card">
-          <div style="font-size:15px;font-weight:800;margin-bottom:10px">Co będzie analizować (${pending.length})</div>
-          <div style="display:flex;flex-direction:column;gap:7px">
-            ${pending.length ? pending.slice(0, pendingLimit).map((t, i) => `
-              <div class="an-row">
-                <span style="width:18px;font-size:11px;color:var(--ios27-text-muted)">${i + 1}</span>
-                <img src="/api/thumb?id=${encodeURIComponent(t.id)}&u=${encodeURIComponent(t.thumb || '')}" alt=""/>
-                <div style="flex:1;min-width:0">
-                  <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(t.title)}</div>
-                  <div style="font-size:11px;color:var(--ios27-text-secondary)">${escapeHtml(t.artist)} · ${escapeHtml(t.source || '')}</div>
-                </div>
-              </div>`).join('') : '<div style="font-size:12px;color:var(--ios27-text-secondary)">Kolejka oczekujących jest pusta — kliknij „Analizuj paczkę” lub włącz nową piosenkę.</div>'}
-          </div>
-          ${pending.length > pendingLimit ? `<button class="mini-btn ios27-pill" id="an-more-pending" style="margin-top:10px;width:100%;justify-content:center">Pokaż 4 więcej (z ${pending.length})</button>` : ''}
-        </div>
-
-        <div class="ios27-glass an-card">
-          <div style="font-size:15px;font-weight:800;margin-bottom:10px">Przeanalizowane i wyniki (${recent.length})</div>
-          <div style="display:flex;flex-direction:column;gap:8px">
-            ${recent.length ? recent.slice(0, analyzedLimit).map(r => `
-              <div class="an-row" style="flex-direction:column;align-items:stretch;gap:7px">
-                <div style="display:flex;align-items:center;gap:10px">
-                  <img src="/api/thumb?id=${encodeURIComponent(r.id)}&u=${encodeURIComponent(r.thumb || '')}" alt=""/>
-                  <div style="flex:1;min-width:0">
-                    <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(r.title)}</div>
-                    <div style="font-size:11px;color:var(--ios27-text-secondary)">${escapeHtml(r.artist)} · ${escapeHtml(r.time_str || '')}</div>
-                  </div>
-                </div>
-                <div class="an-pills" style="margin-top:0">
-                  <span class="an-tag accent">${r.bpm} BPM</span>
-                  <span class="an-tag accent">Tonacja ${escapeHtml(r.camelot)}</span>
-                  <span class="an-tag">Energia ${r.energy_pct}%</span>
-                  <span class="an-tag">${r.loudness_db} dB</span>
-                  <span class="an-tag">Pop ${r.popularity_pct}%</span>
-                  <span class="an-tag">Klaster #${r.cluster_num} (${r.cluster_pct}%)</span>
-                  <span class="an-tag green">${escapeHtml(r.mode)}</span>
-                </div>
-              </div>`).join('') : '<div style="font-size:12px;color:var(--ios27-text-secondary)">Brak przeanalizowanych wyników.</div>'}
-          </div>
-          ${recent.length > analyzedLimit ? `<button class="mini-btn ios27-pill" id="an-more-analyzed" style="margin-top:10px;width:100%;justify-content:center">Pokaż 4 więcej (z ${recent.length})</button>` : ''}
-        </div>
-
-        <div class="ios27-glass an-card">
-          <div style="font-size:15px;font-weight:800;margin-bottom:6px">Rozkład bazy AI (${ov.clusters_count || 0} klastrów gustu)</div>
-          <div style="font-size:12px;color:var(--ios27-text-secondary);margin-bottom:10px">Śr. tempo: ${ov.avg_bpm || 0} BPM · Śr. energia: ${ov.avg_energy_pct || 0}% · Śr. głośność: ${ov.avg_loudness_db || 0} dB</div>
-          ${buildBpmHistogramSvg(ov.bpm_bins)}
-          <div class="an-pills" style="margin-top:10px">
-            ${(ov.top_camelots || []).map(c => `<span class="an-tag">${escapeHtml(c.code)}: ${c.count} utw.</span>`).join('')}
-          </div>
-        </div>
-
-        <div class="ios27-glass an-card">
-          <div style="font-size:15px;font-weight:800;margin-bottom:8px">Wykonawcy blisko pełnej analizy (próg 15)</div>
-          <div style="display:flex;flex-direction:column;gap:8px">
-            ${favs.length ? favs.map(f => `
-              <div class="an-row" style="justify-content:space-between">
-                <div style="min-width:0;flex:1">
-                  <div style="font-size:13px;font-weight:700;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">${escapeHtml(f.artist)}</div>
-                  <div style="font-size:11px;color:var(--ios27-text-secondary)">${f.count} / 15 odkrytych · ${f.crawled ? 'Zindeksowano całość' : 'Oczekuje na próg 15'}</div>
-                </div>
-                <button class="mini-btn ios27-pill an-crawl-one" data-art="${escapeHtml(f.artist)}">${f.crawled ? 'Odśwież' : 'Analizuj'}</button>
-              </div>`).join('') : '<div style="font-size:12px;color:var(--ios27-text-secondary)">Słuchaj więcej utworów, aby zobaczyć postęp wykonawców.</div>'}
-          </div>
-        </div>
-
-        <div class="ios27-glass an-card">
-          <div style="font-size:15px;font-weight:800;margin-bottom:8px">Pominięte przez analizator (${failed.length})</div>
-          <div style="display:flex;flex-direction:column;gap:6px">
-            ${failed.length ? failed.slice(0, 6).map(f => `
-              <div style="font-size:12px;display:flex;justify-content:space-between;gap:8px;padding-bottom:5px;border-bottom:1px solid rgba(255,255,255,0.06)">
-                <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.artist)} - ${escapeHtml(f.title)}</span>
-                <span style="color:#ff8a9b;flex-shrink:0">${escapeHtml(f.reason)}</span>
-              </div>`).join('') : '<div style="font-size:12px;color:var(--ios27-text-secondary)">Brak odrzuconych utworów w tej sesji.</div>'}
-          </div>
-        </div>
-      `;
-
-      document.getElementById('an-btn-batch').onclick = async () => {
-        const curr = state.queue[state.currentIndex];
-        await fetch('/api/discover-now', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ seed: curr || null, count: s.batch_size || 5 })
-        });
-        showToast(`Dodano paczkę +${s.batch_size || 5} utworów do kolejki analiz`);
-        loadAnalysisDetails(true);
-      };
-      document.getElementById('an-btn-flush').onclick = async () => {
-        const r = await fetch('/api/worker/flush', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-        const d = await r.json();
-        showToast(`Zapisano indeks (${d.clusters || 0} klastrów gustu)`);
-        loadAnalysisDetails(true);
-      };
-      const mp = document.getElementById('an-more-pending');
-      if (mp) mp.onclick = () => { pendingLimit += 4; renderAnalysisSheet(); };
-      const ma = document.getElementById('an-more-analyzed');
-      if (ma) ma.onclick = () => { analyzedLimit += 4; renderAnalysisSheet(); };
-
-      sc.querySelectorAll('.an-crawl-one').forEach(b => {
-        b.onclick = async () => {
-          await fetch('/api/artist/analyze-all', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: b.dataset.art })
-          });
-          showToast(`Analiza biblioteki ${b.dataset.art} w toku`);
-          loadAnalysisDetails(true);
-        };
-      });
-
-      if (typeof createIos27Slider === 'function') {
-        createIos27Slider(document.getElementById('an-sl-batch'), {
-          min: 1, max: 20, value: s.batch_size || 5,
-          onInput: (v) => { document.getElementById('an-lbl-batch').textContent = v + ' utw.'; },
-          onChange: async (v) => {
-            await fetch('/api/worker-config', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ batch_size: v })
-            });
-            showToast(`Rozmiar paczki: ${v} utworów`);
-            loadAnalysisDetails(true);
-          }
-        });
-        createIos27Slider(document.getElementById('an-sl-batt'), {
-          min: 0, max: 80, value: s.min_battery_pct ?? 20,
-          onInput: (v) => { document.getElementById('an-lbl-batt').textContent = v === 0 ? 'Wył.' : (v + '%'); },
-          onChange: async (v) => {
-            localStorage.setItem('pm_min_batt', String(v));
-            await fetch('/api/worker-config', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ min_battery_pct: v })
-            });
-            showToast(v === 0 ? 'Limit baterii wyłączony' : `Próg baterii: ${v}%`);
-            loadAnalysisDetails(true);
-          }
-        });
-      }
-    } catch (e) {
-      sc.innerHTML = `<div class="ios27-glass an-card"><div style="color:#ff8a9b">Blad renderowania UI: ${escapeHtml(String(e))}</div></div>`;
-    }
+    return sh;
   }
 
   function openAnalysisSheet() {
-    ensureAnalysisSheet();
-    pendingLimit = 4;
-    analyzedLimit = 4;
-    anData = null;
-    document.getElementById('an-sheet').classList.add('open');
-    loadAnalysisDetails(true);
-    clearInterval(anPoll);
-    anPoll = setInterval(() => loadAnalysisDetails(false), 3000);
+    const sh = ensureAnHost();
+    sh.classList.add('open');
+    window.dispatchEvent(new CustomEvent('pm-an-sync', { detail: { open: true } }));
   }
+
   function closeAnalysisSheet() {
     const sh = document.getElementById('an-sheet');
     if (sh) sh.classList.remove('open');
-    clearInterval(anPoll);
+    window.dispatchEvent(new CustomEvent('pm-an-sync', { detail: { open: false } }));
   }
 
   const origRenderAn = window.render;
@@ -2198,29 +1936,16 @@
       b.id = 'btn-open-analysis-prof';
       b.className = 'btn ios27-pill btn-ghost';
       b.style.padding = '7px 12px';
-      b.textContent = 'Analiza';
+      b.textContent = 'Analiza AI';
       b.onclick = openAnalysisSheet;
       expBtn.parentNode.insertBefore(b, expBtn);
     }
   };
 
-  const origToggleProfAn = window.toggleProfileMenu;
-  window.toggleProfileMenu = function (force) {
-    origToggleProfAn.apply(this, arguments);
-    const dd = document.getElementById('profile-dropdown');
-    if (!dd || dd.querySelector('#dd-analysis')) return;
-    const b = document.createElement('button');
-    b.id = 'dd-analysis';
-    b.className = 'dropdown-item';
-    b.textContent = 'Analiza AI';
-    b.onclick = () => { window.toggleProfileMenu(false); openAnalysisSheet(); };
-    const recapBtn = dd.querySelector('#dd-my-recap');
-    if (recapBtn) recapBtn.after(b);
-    else dd.insertBefore(b, dd.firstChild);
-  };
-
   window.openAnalysisSheet = openAnalysisSheet;
+  window.closeAnalysisSheet = closeAnalysisSheet;
 })();
+
 
 
 // --- PHASE7_SMART_SKIP_YT_SYNC ---
