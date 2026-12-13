@@ -234,9 +234,16 @@ public class BackgroundWorker {
     private void loop() {
         while (true) {
             try {
-                JSONObject tr = q.poll(3, TimeUnit.SECONDS);
+                if (pausedByUser) {
+                    active = false; currentTrack = ""; currentStage = "Zatrzymano";
+                    if (unsaved > 0) { eng.persist(); unsaved = 0; }
+                    Thread.sleep(1000);
+                    continue;
+                }
+                JSONObject tr = q.poll(2, TimeUnit.SECONDS);
+                if (pausedByUser && tr != null) { q.offer(tr); continue; }
                 if (tr == null) {
-                    if (continuous && checkBatteryAllowed() && eng.n < 2500) {
+                    if (continuous && !pausedByUser && checkBatteryAllowed() && eng.n < 10000) {
                         int added = smartDiscover(null, batchSize);
                         if (added == 0) Thread.sleep(6000);
                     } else {
@@ -253,11 +260,12 @@ public class BackgroundWorker {
                 db.queueDb("del", vid, null);
                 active = true; currentTrack = tr.optString("artist") + " - " + tr.optString("title"); currentStage = "Oczekiwanie...";
                 boolean lp = false;
-                while (!checkBatteryAllowed()) {
+                while (!checkBatteryAllowed() && !pausedByUser) {
                     currentStage = pausedReason;
                     if (!lp) { LogBus.add("WORKER", pausedReason); lp = true; }
                     Thread.sleep(5000);
                 }
+                if (pausedByUser) continue;
                 processOne(tr);
                 String ak = tr.optString("_from_full_artist", "");
                 if (!ak.isEmpty()) synchronized (artistProgress) {
@@ -265,7 +273,7 @@ public class BackgroundWorker {
                     if (pr != null) try { pr.put("done", pr.optInt("done") + 1); } catch (Throwable ignored) {}
                 }
                 if (q.isEmpty()) {
-                    if (continuous && checkBatteryAllowed() && eng.n < 2500 && smartDiscover(null, batchSize) > 0) continue;
+                    if (continuous && !pausedByUser && checkBatteryAllowed() && eng.n < 10000 && smartDiscover(null, batchSize) > 0) continue;
                     active = false; currentTrack = ""; currentStage = "";
                     if (unsaved > 0) { eng.persist(); unsaved = 0; }
                 }
@@ -275,34 +283,41 @@ public class BackgroundWorker {
     }
 
     private void processOne(JSONObject tr) {
-        String vid = tr.optString("id", tr.optString("video_id")); if (vid.isEmpty() || !eng.ready || eng.idToIdx.containsKey(vid)) return;
+        String vid = tr.optString("id", tr.optString("video_id")); if (vid.isEmpty() || eng.idToIdx.containsKey(vid)) return;
         String label = tr.optString("artist") + " - " + tr.optString("title");
         currentStage = "Szukanie probki audio..."; String[] prev = AudioAnalyzer.findPreview(tr.optString("artist"), tr.optString("title"));
         if (prev == null) { addFail(vid, tr, "Brak probki w Deezer/iTunes"); return; }
         currentStage = "Dekodowanie audio (Android MediaCodec)..."; float[] pcm = AudioAnalyzer.decodePreviewTo24k(ctx, prev[0]);
         if (pcm == null || pcm.length < 24000 * 5) { addFail(vid, tr, "Krotka lub bledna probka"); return; }
-        currentStage = "Analiza BPM i tonacji Camelota..."; Object[] dj = AudioAnalyzer.analyzeDj(pcm);
+        currentStage = "Analiza DSP (MFCC + Chroma + BPM + Camelot)..."; Object[] dj = AudioAnalyzer.analyzeDj(pcm);
         float bpm = (Float) dj[0], energy = (Float) dj[2], loud = (Float) dj[3], pop = Float.parseFloat(prev[1]); String cam = (String) dj[1];
         float bright = dj.length > 4 ? (Float) dj[4] : 0.5f, vocal = dj.length > 5 ? (Float) dj[5] : 0.5f, perc = dj.length > 6 ? (Float) dj[6] : 0.5f;
-        try { tr.put("brightness", Math.round(bright * 1000f) / 1000f).put("vocalness", Math.round(vocal * 1000f) / 1000f).put("percussive", Math.round(perc * 1000f) / 1000f); } catch (Throwable ignored) {}
+        float dynVar = dj.length > 7 ? (Float) dj[7] : 0.4f;
+        float[] mfcc = dj.length > 8 ? (float[]) dj[8] : null;
+        float[] chroma = dj.length > 9 ? (float[]) dj[9] : null;
+        try {
+            tr.put("brightness", Math.round(bright * 1000f) / 1000f)
+              .put("vocalness", Math.round(vocal * 1000f) / 1000f)
+              .put("percussive", Math.round(perc * 1000f) / 1000f)
+              .put("dyn_var", Math.round(dynVar * 1000f) / 1000f);
+            JSONArray dspArr = new JSONArray();
+            if (mfcc != null) for (float v : mfcc) dspArr.put(Math.round(v * 10000f) / 10000f);
+            if (chroma != null) for (float v : chroma) dspArr.put(Math.round(v * 10000f) / 10000f);
+            if (dspArr.length() >= 12) tr.put("dsp_vec", dspArr);
+        } catch (Throwable ignored) {}
 
-        float[] vMert = null, vMel = null, vRhy = null, vTim = null;
-        synchronized (eng) {
-            Integer pix = eng.idToIdx.get(tr.optString("_parent_id"));
-            if (pix != null) { vMert = eng.mert[pix].clone(); if (eng.mel != null) vMel = eng.mel[pix].clone(); if (eng.rhy != null) vRhy = eng.rhy[pix].clone(); if (eng.tim != null) vTim = eng.tim[pix].clone(); }
-            else if (!eng.clusters.isEmpty()) vMert = eng.clusters.get(0).clone();
-        }
-        if (vMert != null) {
-            currentStage = "Zapis wektorow..."; int[] cl = eng.appendTrack(tr, vMert, vMel, vRhy, vTim, bpm, cam, energy, loud, pop);
-            processedCount++; unsaved++; lastAdded = label;
-            try {
-                JSONObject res = new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("bpm", Math.round(bpm * 10f) / 10f).put("camelot", cam).put("energy_pct", Math.round(energy * 100f)).put("loudness_db", Math.round(loud * 10f) / 10f).put("popularity_pct", Math.round(pop * 100f)).put("mode", "Natywny APK (MediaCodec + sasiad)").put("cluster_num", cl[0]).put("cluster_pct", cl[1]).put("time_str", new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()));
-                synchronized (recentResults) { recentResults.addFirst(res); while (recentResults.size() > 60) recentResults.removeLast(); }
-            } catch (Throwable ignored) {}
-            LogBus.add("WORKER", "Dodano (APK): " + label + " [" + Math.round(bpm) + " BPM, " + cam + "]");
-            enrichCrowdAsync(vid, tr.optString("artist"), tr.optString("title"));
-            if (unsaved >= 2) { eng.persist(); unsaved = 0; }
-        }
+        currentStage = "Synteza przestrzeni akustycznej...";
+        float[][] vecs = eng.synthesizeAcousticVectors(tr, bpm, cam, energy, loud, bright, vocal, perc, mfcc, chroma);
+        currentStage = "Zapis wektorow...";
+        int[] cl = eng.appendTrack(tr, vecs[0], vecs[1], vecs[2], vecs[3], bpm, cam, energy, loud, pop);
+        processedCount++; unsaved++; lastAdded = label;
+        try {
+            JSONObject res = new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("bpm", Math.round(bpm * 10f) / 10f).put("camelot", cam).put("energy_pct", Math.round(energy * 100f)).put("loudness_db", Math.round(loud * 10f) / 10f).put("popularity_pct", Math.round(pop * 100f)).put("mode", "Natywny DSP (MFCC + Chroma + Camelot)").put("cluster_num", cl[0]).put("cluster_pct", cl[1]).put("time_str", new SimpleDateFormat("HH:mm:ss", Locale.US).format(new Date()));
+            synchronized (recentResults) { recentResults.addFirst(res); while (recentResults.size() > 60) recentResults.removeLast(); }
+        } catch (Throwable ignored) {}
+        LogBus.add("WORKER", "Dodano (DSP): " + label + " [" + Math.round(bpm) + " BPM, " + cam + "]");
+        enrichCrowdAsync(vid, tr.optString("artist"), tr.optString("title"));
+        if (unsaved >= 2) { eng.persist(); unsaved = 0; }
     }
 
     private void addFail(String vid, JSONObject tr, String reason) {

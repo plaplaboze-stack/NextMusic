@@ -72,6 +72,12 @@ const SessionSlidersIcon = (
   </svg>
 );
 
+const ActivityIcon = (
+  <svg viewBox="0 0 24 24" width={16} height={16} fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
+    <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+  </svg>
+);
+
 const SearchSvg = (
   <svg viewBox="0 0 24 24" width={15} height={15} fill="none" stroke="currentColor" strokeWidth={2.2} strokeLinecap="round" strokeLinejoin="round">
     <circle cx="11" cy="11" r="8" /><path d="m21 21-4.3-4.3" />
@@ -431,7 +437,7 @@ const AnalysisSheetHost = memo(function AnalysisSheetHost({ lang }: { lang: stri
       battDraggingRef.current = false;
       window.removeEventListener('pointerup', onEnd, true);
       window.removeEventListener('touchend', onEnd, true);
-      commitBattery(battDraftRef.current);
+      setTimeout(() => commitBattery(battDraftRef.current), 30);
     };
     window.addEventListener('pointerup', onEnd, true);
     window.addEventListener('touchend', onEnd, true);
@@ -750,7 +756,7 @@ const AnalysisSheetHost = memo(function AnalysisSheetHost({ lang }: { lang: stri
           />
 
           {visibleArtists.length > 0 ? (
-            <GlassAccordion variant="tiles" tempo="quick" className="w-full">
+            <GlassAccordion variant="tiles" tempo="quick" className="w-full" data-theme="dark">
               {visibleArtists.map((art: any) => (
                 <GlassAccordionItem
                   key={art.name}
@@ -1220,7 +1226,7 @@ const ProfileHeaderHost = memo(function ProfileHeaderHost({ lang, setLang }: { l
             <Settings />
             <span>{isEn ? 'Settings & API' : 'Ustawienia'}</span>
           </GlassDropdownMenuItem>
-          <GlassDropdownMenuItem onSelect={() => setLang(isEn ? 'pl' : 'en')}>\
+          <GlassDropdownMenuItem onSelect={() => setLang(isEn ? 'pl' : 'en')}>
             <Globe />
             <span>{isEn ? 'Language: English → PL' : 'Język: Polski → EN'}</span>
           </GlassDropdownMenuItem>
