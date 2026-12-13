@@ -448,7 +448,7 @@ public class VectorEngine {
                 if (wantPunch && percussive[i] >= 0f) metaBonus[i] += (percussive[i] - 0.42f) * 0.22f;
             }
 
-            String[] toks = promptText.split("\s+"); List<Integer> matched = new ArrayList<>();
+            String[] toks = promptText.split("\\s+"); List<Integer> matched = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 JSONObject m = metaList.get(i);
                 String hay = (m.optString("title") + " " + m.optString("artist") + " " + genres[i] + " " + crowdTagsMap.getOrDefault(m.optString("id"), "") + " " + m.optString("year")).toLowerCase();
@@ -458,7 +458,7 @@ public class VectorEngine {
             if (!matched.isEmpty()) { qPrompt = new float[dMert]; for (int ix : matched) for (int d = 0; d < dMert; d++) qPrompt[d] += mert[ix][d]; normVec(qPrompt); }
         }
         if (!moodRegex.isEmpty()) {
-            String[] mToks = moodRegex.split("\|");
+            String[] mToks = moodRegex.split("\\|");
             List<Integer> mMatched = new ArrayList<>();
             for (int i = 0; i < n; i++) {
                 JSONObject m = metaList.get(i);
