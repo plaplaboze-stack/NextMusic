@@ -1,0 +1,1976 @@
+import json
+import math
+import os
+import random
+import sqlite3
+import threading
+import time
+from datetime import datetime
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from collections import deque
+from urllib.parse import parse_qs, quote, urlparse
+
+import numpy as np
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "user_taste.db")
+SEEDS_PATH = os.path.join(BASE_DIR, "my_seeds.json")
+INDEX_PATH = os.path.join(BASE_DIR, "music_index.npz")
+META_PATH = os.path.join(BASE_DIR, "music_meta.json")
+PORT = 8000
+
+import mimetypes
+from urllib.parse import unquote
+
+MUSIC_DIRS = [
+    os.path.expanduser("~/storage/music"),
+    os.path.expanduser("~/storage/downloads"),
+]
+AUDIO_EXTS = (".mp3", ".flac", ".m4a", ".ogg", ".wav", ".opus", ".aac")
+
+def list_local_audio():
+    items = []
+    seen = set()
+    for base in MUSIC_DIRS:
+        if not os.path.isdir(base):
+            continue
+        for root, _, files in os.walk(base):
+            if "PulseMusic" in root:
+                continue
+            for fn in files:
+                if fn.lower().endswith(AUDIO_EXTS):
+                    full = os.path.join(root, fn)
+                    real = os.path.realpath(full)
+                    if real in seen:
+                        continue
+                    seen.add(real)
+                    name = os.path.splitext(fn)[0]
+                    parts = name.split(" - ", 1)
+                    artist = parts[0].strip() if len(parts) == 2 else "Lokalna biblioteka"
+                    title = parts[1].strip() if len(parts) == 2 else name
+                    items.append({
+                        "id": "local_" + str(abs(hash(real))),
+                        "title": title,
+                        "artist": artist,
+                        "audioUrl": "/api/local-file?path=" + quote(real),
+                        "thumb": "/icon-192.png",
+                        "fallbackThumb": "/icon-192.png",
+                        "localPath": real,
+                    })
+                    if len(items) >= 300:
+                        return items
+    return items
+
+
+LOG_PATH = os.path.join(BASE_DIR, "pulsemusic.log")
+LOG_BUF = deque(maxlen=250)
+LOG_LOCK = threading.Lock()
+
+def add_log(tag, msg):
+    line = f"[{datetime.now().strftime('%H:%M:%S')}] [{tag}] {msg}"
+    with LOG_LOCK:
+        LOG_BUF.append(line)
+        try:
+            with open(LOG_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
+
+
+EVENT_WEIGHTS = {
+    "play_start": 0.0,
+    "skip_early": -2.0,
+    "skip_heard": 0.0,
+    "skip_mood": 0.0,
+    "skip_dislike": -3.0,
+    "skip_mid": -0.8,
+    "skip_late": 0.3,
+    "complete": 1.0,
+    "seek_back": 3.0,
+    "queue_add": 2.5,
+    "manual_play": 4.0,
+    "search": 0.2,
+}
+
+db_lock = threading.Lock()
+conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+conn.row_factory = sqlite3.Row
+
+
+class MusicVectorEngine:
+    def __init__(self):
+        self.ready = False
+        self.meta = []
+        self.id_to_idx = {}
+        self.mert = None
+        self.mel = None
+        self.rhy = None
+        self.tim = None
+        self.mulan = None
+        self.has_mulan = False
+        self.bpm = None
+        self.camelot = []
+        self.energy = None
+        self.loudness = None
+        self.popularity = None
+        self.is_seed = None
+        self.clusters = []
+        self.load()
+
+    def load(self):
+        if not (os.path.exists(INDEX_PATH) and os.path.exists(META_PATH)):
+            self.ready = False
+            return False
+        try:
+            with open(META_PATH, "r", encoding="utf-8") as f:
+                meta = json.load(f)
+            npz = np.load(INDEX_PATH, allow_pickle=False)
+            n = min(len(meta), len(npz["mert"]))
+            if n == 0:
+                self.ready = False
+                return False
+
+            self.meta = meta[:n]
+            self.id_to_idx = {m["id"]: i for i, m in enumerate(self.meta)}
+
+            def norm_mat(arr):
+                m = np.nan_to_num(arr[:n].astype(np.float32), nan=0.0)
+                norms = np.linalg.norm(m, axis=1, keepdims=True) + 1e-9
+                return m / norms
+
+            self.mert = norm_mat(npz["mert"])
+            self.mel = norm_mat(npz["merit_mel"]) if "merit_mel" in npz else None
+            self.rhy = norm_mat(npz["merit_rhy"]) if "merit_rhy" in npz else None
+            self.tim = norm_mat(npz["merit_tim"]) if "merit_tim" in npz else None
+
+            if "mulan" in npz:
+                mu = np.nan_to_num(npz["mulan"][:n].astype(np.float32), nan=0.0)
+                mu_norms = np.linalg.norm(mu, axis=1, keepdims=True)
+                self.has_mulan = bool(np.any(mu_norms > 1e-6))
+                self.mulan = mu / (mu_norms + 1e-9)
+            else:
+                self.has_mulan = False
+                self.mulan = None
+
+            self.bpm = np.nan_to_num(npz["bpm"][:n].astype(np.float32), nan=120.0)
+            self.camelot = [str(c) for c in npz["camelot"][:n]]
+            self.energy = np.nan_to_num(npz["energy"][:n].astype(np.float32), nan=0.5)
+            self.loudness = np.nan_to_num(npz["loudness_db"][:n].astype(np.float32), nan=-14.0)
+            self.popularity = np.nan_to_num(npz["popularity"][:n].astype(np.float32), nan=0.5)
+            self.is_seed = np.array([bool(m.get("is_seed", False)) for m in self.meta], dtype=bool)
+            self._build_taste_clusters()
+            self.ready = True
+            return True
+        except Exception as e:
+            print("Błąd ładowania indeksu:", e)
+            self.ready = False
+            return False
+
+    def _build_taste_clusters(self, max_k=5):
+        seed_idxs = np.where(self.is_seed)[0]
+        if len(seed_idxs) < 3:
+            seed_idxs = np.arange(len(self.meta))
+        vecs = self.mert[seed_idxs]
+        k = min(max_k, max(1, len(vecs) // 4))
+        if k <= 1:
+            c = vecs.mean(axis=0)
+            self.clusters = [c / (np.linalg.norm(c) + 1e-9)]
+            return
+        rng = np.random.default_rng(42)
+        centroids = vecs[rng.choice(len(vecs), size=k, replace=False)].copy()
+        for _ in range(10):
+            sims = vecs @ centroids.T
+            labels = np.argmax(sims, axis=1)
+            for j in range(k):
+                pts = vecs[labels == j]
+                if len(pts) > 0:
+                    c = pts.mean(axis=0)
+                    centroids[j] = c / (np.linalg.norm(c) + 1e-9)
+        self.clusters = [centroids[j] for j in range(k)]
+
+    @staticmethod
+    def camelot_score(c1: str, c2: str) -> float:
+        if not c1 or not c2 or len(c1) < 2 or len(c2) < 2:
+            return 0.5
+        try:
+            n1, l1 = int(c1[:-1]), c1[-1].upper()
+            n2, l2 = int(c2[:-1]), c2[-1].upper()
+        except ValueError:
+            return 0.5
+        if n1 == n2 and l1 == l2:
+            return 1.0
+        if n1 == n2 and l1 != l2:
+            return 0.90  # Względna durowa/molowa (np. 8A <-> 8B)
+        diff = min((n1 - n2) % 12, (n2 - n1) % 12)
+        if l1 == l2 and diff == 1:
+            return 0.85  # Sąsiad na kole kwintowym (np. 8A <-> 9A)
+        if l1 == l2 and diff == 2:
+            return 0.50  # Energy boost (+2)
+        return 0.0
+
+    @staticmethod
+    def bpm_score(b1: float, b2: float) -> float:
+        if b1 <= 0 or b2 <= 0:
+            return 0.5
+        ratios = [abs(b2 - b1) / b1, abs(b2 * 2.0 - b1) / b1, abs(b2 * 0.5 - b1) / b1]
+        best_diff = min(ratios)
+        return math.exp(-(best_diff ** 2) / (2 * (0.08 ** 2)))
+
+    @staticmethod
+    def target_volume(loud_db: float) -> int:
+        # Normalizacja głośności względem -14 dB dla YouTube IFrame (skala 35-100)
+        delta = -14.0 - float(loud_db)
+        vol = 80.0 * (10.0 ** (delta / 40.0))
+        return int(max(35, min(100, round(vol))))
+
+
+engine_lock = threading.Lock()
+engine = MusicVectorEngine()
+
+
+def init_db():
+    with db_lock:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                hour INTEGER NOT NULL,
+                event_type TEXT NOT NULL,
+                video_id TEXT,
+                title TEXT,
+                artist TEXT,
+                position_sec REAL DEFAULT 0,
+                duration_sec REAL DEFAULT 0,
+                weight REAL DEFAULT 0,
+                discovery INTEGER DEFAULT 50,
+                energy INTEGER DEFAULT 50,
+                bpm_match INTEGER DEFAULT 50,
+                meta TEXT
+            );
+            CREATE TABLE IF NOT EXISTS tracks_cache (
+                video_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                artist TEXT NOT NULL,
+                thumb TEXT,
+                fallback_thumb TEXT,
+                source TEXT DEFAULT 'seed',
+                play_count INTEGER DEFAULT 0,
+                skip_early_count INTEGER DEFAULT 0,
+                last_played_ts INTEGER DEFAULT 0,
+                taste_score REAL DEFAULT 0.0
+            );
+            CREATE TABLE IF NOT EXISTS ab_tests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                seed_id TEXT,
+                winner TEXT NOT NULL,
+                pro_side TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                cache_key TEXT PRIMARY KEY,
+                data_json TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS favorite_artists (
+                artist_key TEXT PRIMARY KEY,
+                artist_name TEXT,
+                crawled INTEGER DEFAULT 0,
+                ts INTEGER DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS saved_queues (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                name TEXT,
+                tracks_json TEXT NOT NULL
+            );
+            """
+        )
+
+        try:
+            conn.execute("ALTER TABLE tracks_cache ADD COLUMN cooldown_until INTEGER DEFAULT 0")
+            conn.commit()
+        except Exception:
+            pass
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS worker_pending (
+                video_id TEXT PRIMARY KEY,
+                payload_json TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            )
+        """)
+        try:
+            conn.execute("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''")
+            conn.commit()
+        except Exception:
+            pass
+        conn.commit()
+
+
+def record_event(payload: dict):
+    now = int(time.time())
+    hour = datetime.now().hour
+    ev_type = str(payload.get("event_type", "play_start"))
+    play_id = str(payload.get("play_id") or "")
+    vid = str(payload.get("video_id") or "")
+    title = str(payload.get("title") or "")
+    artist = str(payload.get("artist") or "")
+    thumb = str(payload.get("thumb") or "")
+    fb_thumb = str(payload.get("fallback_thumb") or "")
+    pos = float(payload.get("position_sec") or 0.0)
+    dur = float(payload.get("duration_sec") or 0.0)
+    disc = int(payload.get("discovery") or 45)
+    eng = int(payload.get("energy") or 65)
+    bpm = int(payload.get("bpm_match") or 80)
+    meta = json.dumps(payload.get("meta") or {}, ensure_ascii=False)
+    # Jeśli użytkownik szybko pominął utwór, który wcześniej lubił -> zamień na skip_mood (bez psucia stałego gustu!)
+    if ev_type == "skip_early" and vid:
+        with db_lock:
+            row = conn.execute("SELECT taste_score, source FROM tracks_cache WHERE video_id = ?", (vid,)).fetchone()
+        if row and (float(row[0] or 0) >= 1.5 or str(row[1] or "") in ("liked", "playlist")):
+            ev_type = "skip_mood"
+            payload["event_type"] = "skip_mood"
+
+    weight = EVENT_WEIGHTS.get(ev_type, 0.0)
+    cooldown_until = 0
+    if ev_type == "skip_heard":
+        cooldown_until = now + 14 * 86400  # 14 dni przerwy bez kary
+    elif ev_type == "skip_dislike":
+        cooldown_until = now + 180 * 86400
+
+    with db_lock:
+        conn.execute(
+            """
+            INSERT INTO events (ts, hour, event_type, video_id, title, artist, position_sec, duration_sec, weight, discovery, energy, bpm_match, meta, play_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (now, hour, ev_type, vid, title, artist, pos, dur, weight, disc, eng, bpm, meta, play_id),
+        )
+        if vid and title:
+            conn.execute(
+                """
+                INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source, play_count, skip_early_count, last_played_ts, taste_score)
+                VALUES (?, ?, ?, ?, ?, 'live', ?, ?, ?, ?)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks_cache.title END,
+                    artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks_cache.artist END,
+                    thumb = CASE WHEN excluded.thumb != '' THEN excluded.thumb ELSE tracks_cache.thumb END,
+                    play_count = tracks_cache.play_count + ?,
+                    skip_early_count = tracks_cache.skip_early_count + ?,
+                    last_played_ts = CASE WHEN ? > 0 THEN ? ELSE tracks_cache.last_played_ts END,
+                    taste_score = tracks_cache.taste_score + ?, cooldown_until = MAX(COALESCE(tracks_cache.cooldown_until, 0), ?)
+                """,
+                (
+                    vid, title, artist, thumb, fb_thumb,
+                    1 if ev_type == "play_start" else 0,
+                    1 if ev_type in ("skip_early", "skip_dislike") else 0,
+                    now if ev_type == "play_start" else 0,
+                    weight,
+                    1 if ev_type == "play_start" else 0,
+                    1 if ev_type in ("skip_early", "skip_dislike") else 0,
+                    now if ev_type == "play_start" else 0,
+                    now if ev_type == "play_start" else 0,
+                    weight,
+                    cooldown_until,
+                ),
+            )
+        conn.commit()
+
+
+def save_seeds(payload: dict):
+    tracks = payload.get("tracks") or []
+    subs = payload.get("subscriptions") or []
+    clean_tracks, seen = [], set()
+    with db_lock:
+        for tr in tracks:
+            vid = str(tr.get("id") or "").strip()
+            if not vid or vid in seen:
+                continue
+            seen.add(vid)
+            title = str(tr.get("title") or "").strip()
+            artist = str(tr.get("artist") or "Nieznany").strip()
+            thumb = str(tr.get("thumb") or "").strip()
+            fb = str(tr.get("fallbackThumb") or "").strip()
+            src = str(tr.get("source") or "ytmusic").strip()
+            clean_tracks.append({"video_id": vid, "title": title, "artist": artist, "thumb": thumb, "source": src})
+            conn.execute(
+                """
+                INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(video_id) DO UPDATE SET
+                    title = excluded.title,
+                    artist = excluded.artist,
+                    thumb = CASE WHEN excluded.thumb != '' THEN excluded.thumb ELSE tracks_cache.thumb END,
+                    fallback_thumb = CASE WHEN excluded.fallback_thumb != '' THEN excluded.fallback_thumb ELSE tracks_cache.fallback_thumb END
+                """,
+                (vid, title, artist, thumb, fb, src),
+            )
+        conn.commit()
+    export_obj = {"exported_at": datetime.now().isoformat(), "total_tracks": len(clean_tracks), "tracks": clean_tracks, "subscriptions": subs}
+    with open(SEEDS_PATH, "w", encoding="utf-8") as f:
+        json.dump(export_obj, f, ensure_ascii=False, indent=2)
+    return export_obj
+
+
+
+def get_phase5_metrics():
+    with db_lock:
+        outcomes = [
+            dict(r) for r in conn.execute(
+                "SELECT video_id, event_type, hour FROM events WHERE event_type IN ('skip_early','skip_mid','skip_late','complete') ORDER BY id ASC"
+            ).fetchall()
+        ]
+        plays_cnt = conn.execute("SELECT COUNT(*) FROM events WHERE event_type = 'play_start'").fetchone()[0]
+        early_cnt = conn.execute("SELECT COUNT(*) FROM events WHERE event_type = 'skip_early'").fetchone()[0]
+        ab_rows = [dict(r) for r in conn.execute("SELECT winner, pro_side FROM ab_tests").fetchall()]
+        non_seed_cache = {
+            r[0] for r in conn.execute("SELECT video_id FROM tracks_cache WHERE source NOT IN ('liked','playlist')").fetchall()
+        }
+
+    # Passa bez skipu + Discovery Success Rate
+    cur_streak, max_streak = 0, 0
+    disc_pos, disc_tot = 0, 0
+    buckets = {"rano": 0, "dzien": 0, "wieczor": 0, "noc": 0}
+
+    for ev in outcomes:
+        b_name, _ = get_time_bucket(ev["hour"])
+        buckets[b_name] += 1
+        is_good = ev["event_type"] in ("complete", "skip_late")
+        if is_good:
+            cur_streak += 1
+            if cur_streak > max_streak:
+                max_streak = cur_streak
+        else:
+            cur_streak = 0
+
+        vid = ev["video_id"]
+        is_discovery = False
+        if engine.ready and vid in engine.id_to_idx:
+            is_discovery = not bool(engine.is_seed[engine.id_to_idx[vid]])
+        elif vid in non_seed_cache:
+            is_discovery = True
+        if is_discovery:
+            disc_tot += 1
+            if is_good:
+                disc_pos += 1
+
+    disc_rate = round((disc_pos / disc_tot) * 100, 1) if disc_tot > 0 else 0.0
+    early_rate = round((early_cnt / plays_cnt) * 100, 1) if plays_cnt > 0 else 0.0
+    ab_pro_wins = sum(1 for r in ab_rows if r["winner"] == r["pro_side"])
+    return {
+        "discovery_success_rate": disc_rate,
+        "discovery_samples": disc_tot,
+        "early_skip_rate": early_rate,
+        "max_streak": max_streak,
+        "cur_streak": cur_streak,
+        "hourly_buckets": buckets,
+        "ab_total": len(ab_rows),
+        "ab_pro_wins": ab_pro_wins,
+    }
+
+
+def generate_ab_test(payload: dict):
+    if not engine.ready:
+        return {"error": "Wgraj najpierw music_index.npz z Kaggle."}
+    seed_id = str(payload.get("current_id") or "")
+    if seed_id not in engine.id_to_idx:
+        seed_id = engine.meta[0]["id"]
+
+    # Zestaw 1: Pełny silnik PRO v4
+    pro_res = recommend_pro({
+        "current_id": seed_id,
+        "current_artist": engine.meta[engine.id_to_idx[seed_id]]["artist"],
+        "recent_ids": [seed_id],
+        "discovery": payload.get("discovery", 55),
+        "energy": payload.get("energy", 65),
+        "bpm_match": payload.get("bpm_match", 85),
+        "limit": 6,
+    })["tracks"]
+
+    # Zestaw 2: Symulacja klasycznego algorytmu (głównie popularność + brak Camelota/fali/skipów)
+    s_idx = engine.id_to_idx[seed_id]
+    s_mert = engine.mert[s_idx]
+    sims = engine.mert @ s_mert
+    classic_scores = 0.55 * sims + 0.45 * engine.popularity
+    order = np.argsort(classic_scores)[::-1]
+    classic_tracks = []
+    for idx in order:
+        m = engine.meta[int(idx)]
+        if m["id"] == seed_id:
+            continue
+        classic_tracks.append({
+            "id": m["id"],
+            "title": m["title"],
+            "artist": m["artist"],
+            "thumb": m.get("thumb") or f"https://i.ytimg.com/vi/{m['id']}/maxresdefault.jpg",
+            "fallbackThumb": f"https://i.ytimg.com/vi/{m['id']}/hqdefault.jpg",
+            "meta_info": f"{round(float(engine.bpm[int(idx)]))} BPM · {engine.camelot[int(idx)]} · pop {int(engine.popularity[int(idx)]*100)}%",
+        })
+        if len(classic_tracks) >= 6:
+            break
+
+    # Dodaj meta_info do pro_res dopiero do ujawnienia po głosowaniu
+    pro_clean = []
+    for t in pro_res:
+        t_copy = dict(t)
+        t_copy["meta_info"] = t_copy.pop("reason", "")
+        pro_clean.append(t_copy)
+
+    pro_side = random.choice(["A", "B"])
+    return {
+        "seed": engine.meta[s_idx],
+        "pro_side": pro_side,
+        "set_a": pro_clean if pro_side == "A" else classic_tracks,
+        "set_b": classic_tracks if pro_side == "A" else pro_clean,
+    }
+
+
+def save_ab_vote(payload: dict):
+    seed_id = str(payload.get("seed_id") or "")
+    winner = str(payload.get("winner") or "")
+    pro_side = str(payload.get("pro_side") or "")
+    if winner in ("A", "B") and pro_side in ("A", "B"):
+        with db_lock:
+            conn.execute(
+                "INSERT INTO ab_tests (ts, seed_id, winner, pro_side) VALUES (?, ?, ?, ?)",
+                (int(time.time()), seed_id, winner, pro_side),
+            )
+            conn.commit()
+        add_log("AI", f"Wynik slepego testu A/B: wybral={winner}, PRO_v4={pro_side}")
+    return get_phase5_metrics()
+
+
+
+def get_recap(period="week"):
+    now = int(time.time())
+    days_map = {"week": 7, "month": 30, "quarter": 90, "year": 365, "all": 36500}
+    days = days_map.get(period, 7)
+    cutoff = now - days * 86400
+
+    with db_lock:
+        evs = [
+            dict(r) for r in conn.execute(
+                "SELECT ts, hour, event_type, video_id, title, artist, position_sec, duration_sec, weight FROM events WHERE ts >= ? ORDER BY ts ASC",
+                (cutoff,)
+            ).fetchall()
+        ]
+
+    plays = [e for e in evs if e["event_type"] == "play_start" and e["video_id"]]
+    outcomes = [e for e in evs if e["event_type"] in ("complete", "skip_late", "skip_mid", "skip_early") and e["video_id"]]
+
+    # Szacowany czas słuchania
+    total_sec = 0.0
+    for o in outcomes:
+        pos = float(o["position_sec"] or 0.0)
+        dur = float(o["duration_sec"] or 0.0)
+        if o["event_type"] == "complete" and dur > 0:
+            total_sec += min(600.0, dur)
+        elif pos > 0:
+            total_sec += min(600.0, pos)
+    if total_sec < len(plays) * 30 and len(plays) > 0:
+        total_sec = max(total_sec, len(plays) * 165.0)
+
+    artist_counts, track_counts, track_meta = {}, {}, {}
+    for pl in plays:
+        vid = pl["video_id"]
+        art = (pl["artist"] or "Nieznany").strip()
+        tit = (pl["title"] or "Utwor").strip()
+        artist_counts[art] = artist_counts.get(art, 0) + 1
+        track_counts[vid] = track_counts.get(vid, 0) + 1
+        track_meta[vid] = {"id": vid, "title": tit, "artist": art}
+
+    def get_thumb(vid):
+        if engine.ready and vid in engine.id_to_idx:
+            return engine.meta[engine.id_to_idx[vid]].get("thumb") or f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
+        return f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg"
+
+    top_artists = [
+        {"artist": a, "plays": c, "minutes": round((c * (total_sec / max(1, len(plays)))) / 60.0)}
+        for a, c in sorted(artist_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    ]
+    top_tracks = [
+        {**track_meta[vid], "plays": c, "thumb": get_thumb(vid), "fallbackThumb": f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg"}
+        for vid, c in sorted(track_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+    ]
+
+    # Rozkład stylów / energii / BPM / pór dnia
+    bpms, energies, cam_counts, style_counts = [], [], {}, {}
+    disc_count, good_outcomes = 0, 0
+    buckets = {"rano": 0, "dzien": 0, "wieczor": 0, "noc": 0}
+
+    for pl in plays:
+        b_name, _ = get_time_bucket(pl["hour"])
+        buckets[b_name] += 1
+        vid = pl["video_id"]
+        if engine.ready and vid in engine.id_to_idx:
+            idx = engine.id_to_idx[vid]
+            b = float(engine.bpm[idx])
+            e = float(engine.energy[idx])
+            bpms.append(b)
+            energies.append(e)
+            c = engine.camelot[idx]
+            cam_counts[c] = cam_counts.get(c, 0) + 1
+            if not bool(engine.is_seed[idx]):
+                disc_count += 1
+            g = (engine.meta[idx].get("genre") or "").strip()
+            if not g:
+                if b < 95: g = "Chill / Ambient"
+                elif b < 118: g = "Groove / Mid-Tempo"
+                elif b < 134: g = "Electronic / Dance"
+                else: g = "High Tempo"
+            style_counts[g] = style_counts.get(g, 0) + 1
+
+    for o in outcomes:
+        if o["event_type"] in ("complete", "skip_late"):
+            good_outcomes += 1
+
+    top_styles = [{"label": k, "count": v} for k, v in sorted(style_counts.items(), key=lambda x: x[1], reverse=True)[:5]]
+    if not top_styles:
+        top_styles = [{"label": k.capitalize(), "count": v} for k, v in buckets.items() if v > 0]
+
+    # Seria do wykresu słupkowego (7, 10 lub 12 słupków)
+    n_bars = 7 if period == "week" else (10 if period == "month" else 12)
+    span = max(86400, (now - cutoff) if period != "all" else (max(86400, (now - evs[0]["ts"]) if evs else 7 * 86400)))
+    step_sec = span / n_bars
+    start_ts = now - span
+    series = []
+    DAY_NAMES = ["Pn", "Wt", "Sr", "Cz", "Pt", "So", "Nd"]
+    MONTH_NAMES = ["Sty", "Lut", "Mar", "Kwi", "Maj", "Cze", "Lip", "Sie", "Wrz", "Paz", "Lis", "Gru"]
+    for i in range(n_bars):
+        b_start = start_ts + i * step_sec
+        b_end = b_start + step_sec
+        cnt = sum(1 for pl in plays if b_start <= pl["ts"] < b_end + (1 if i == n_bars - 1 else 0))
+        dt = datetime.fromtimestamp(b_start + step_sec * 0.5)
+        if period == "week":
+            lbl = DAY_NAMES[dt.weekday()]
+        elif period == "year":
+            lbl = MONTH_NAMES[dt.month - 1]
+        else:
+            lbl = dt.strftime("%d.%m")
+        series.append({"label": lbl, "value": cnt})
+
+    avg_bpm = round(float(np.mean(bpms))) if bpms else 120
+    avg_energy = round(float(np.mean(energies)) * 100) if energies else 60
+    top_cam = max(cam_counts.items(), key=lambda x: x[1])[0] if cam_counts else "8A"
+    disc_pct = round((disc_count / len(plays)) * 100) if plays else 0
+    skip_free_pct = round((good_outcomes / len(outcomes)) * 100) if outcomes else 100
+
+    # Archetyp słuchacza
+    dom_bucket = max(buckets.items(), key=lambda x: x[1])[0]
+    if disc_pct >= 50:
+        archetype = "Lowca Niszy"
+        arch_desc = "Często sięgasz po nowych, nieznanych wykonawców spoza głównych list."
+    elif dom_bucket == "noc":
+        archetype = "Nocny Odkrywca"
+        arch_desc = "Twoje najlepsze sesje muzyczne rozkręcają się późnym wieczorem i w nocy."
+    elif avg_bpm >= 124:
+        archetype = "Architekt Pulsu"
+        arch_desc = "Wybierasz wyraziste tempo i dynamiczne przejścia bez zwalniania."
+    else:
+        archetype = "Koneser Klimatu"
+        arch_desc = "Cenisz spójną barwę dźwięku i płynny przepływ nastroju."
+
+    return {
+        "period": period,
+        "total_plays": len(plays),
+        "total_minutes": max(0, round(total_sec / 60.0)),
+        "unique_tracks": len(track_counts),
+        "unique_artists": len(artist_counts),
+        "discovery_pct": disc_pct,
+        "skip_free_pct": skip_free_pct,
+        "avg_bpm": avg_bpm,
+        "avg_energy": avg_energy,
+        "top_camelot": top_cam,
+        "archetype": archetype,
+        "archetype_desc": arch_desc,
+        "top_artists": top_artists,
+        "top_tracks": top_tracks,
+        "top_styles": top_styles,
+        "hourly_buckets": buckets,
+        "series": series,
+    }
+
+
+
+import re
+try:
+    import requests as _req
+except Exception:
+    _req = None
+_ytm_instance = None
+def get_ytm():
+    global _ytm_instance
+    if _ytm_instance is not None:
+        return _ytm_instance
+    try:
+        from ytmusicapi import YTMusic
+        _ytm_instance = YTMusic()
+        return _ytm_instance
+    except Exception as e:
+        add_log("ERR", f"ytmusicapi init blad: {e}")
+        return None
+
+
+
+def worker_queue_db(op, vid=None, item=None):
+    with db_lock:
+        if op == "add" and vid and item:
+            conn.execute("INSERT OR REPLACE INTO worker_pending (video_id, payload_json, ts) VALUES (?, ?, ?)", (vid, json.dumps(item, ensure_ascii=False), int(time.time())))
+            conn.commit()
+        elif op == "del" and vid:
+            conn.execute("DELETE FROM worker_pending WHERE video_id = ?", (vid,))
+            conn.commit()
+        elif op == "load":
+            rows = conn.execute("SELECT payload_json FROM worker_pending ORDER BY ts ASC").fetchall()
+            return [json.loads(r[0]) for r in rows]
+    return []
+
+def artist_db_handler(action, artist_name):
+    akey = str(artist_name or "").lower().strip()
+    if not akey:
+        return 0, False
+    with db_lock:
+        if action == "mark_crawled":
+            conn.execute(
+                "INSERT INTO favorite_artists (artist_key, artist_name, crawled, ts) VALUES (?, ?, 1, ?) ON CONFLICT(artist_key) DO UPDATE SET crawled=1, ts=excluded.ts",
+                (akey, artist_name, int(time.time()))
+            )
+            conn.commit()
+            return 0, True
+        row = conn.execute("SELECT crawled FROM favorite_artists WHERE artist_key = ?", (akey,)).fetchone()
+        already = bool(row and row[0] == 1)
+        cnt = conn.execute(
+            "SELECT COUNT(DISTINCT video_id) FROM tracks_cache WHERE lower(artist) LIKE ? AND skip_early_count = 0",
+            (f"%{akey}%",)
+        ).fetchone()[0]
+        return cnt, already
+
+
+def _clean_lrc_q(s):
+    s = re.sub(r"[\(\[].*?[\)\]]", " ", str(s or ""))
+    s = re.sub(r"\b(feat\.?|ft\.?|official|video|audio|lyrics|hd|4k)\b", " ", s, flags=re.I)
+    return re.sub(r"\s+", " ", s).strip()
+
+
+def parse_lrc(lrc_text):
+    synced = []
+    for line in (lrc_text or "").splitlines():
+        m = re.findall(r"\[(\d+):(\d+(?:\.\d+)?)\]", line)
+        txt = re.sub(r"\[\d+:\d+(?:\.\d+)?\]", "", line).strip()
+        if m and txt:
+            for mm, ss in m:
+                synced.append({"time": int(mm) * 60 + float(ss), "text": txt})
+    synced.sort(key=lambda x: x["time"])
+    return synced
+
+
+
+THUMB_CACHE = {}
+
+def fetch_thumb_bytes(vid="", url=""):
+    key = f"{vid}::{url}"
+    if key in THUMB_CACHE:
+        return THUMB_CACHE[key]
+    cands = []
+    if url and url.startswith("http"):
+        cands.append(url)
+    if vid and not vid.startswith("local_"):
+        cands.extend([
+            f"https://i.ytimg.com/vi/{vid}/sddefault.jpg",
+            f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            f"https://i.ytimg.com/vi/{vid}/mqdefault.jpg",
+        ])
+    headers = {"User-Agent": "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0 Mobile Safari/537.36"}
+    for u in cands:
+        try:
+            if _req is None:
+                break
+            r = _req.get(u, headers=headers, timeout=5)
+            if r.status_code == 200 and len(r.content) > 1200:
+                mime = r.headers.get("Content-Type", "image/jpeg").split(";")[0]
+                if len(THUMB_CACHE) > 250:
+                    THUMB_CACHE.pop(next(iter(THUMB_CACHE)))
+                THUMB_CACHE[key] = (mime, r.content)
+                return mime, r.content
+        except Exception:
+            pass
+    icon_p = os.path.join(BASE_DIR, "icon-192.png")
+    if os.path.exists(icon_p):
+        with open(icon_p, "rb") as f:
+            return "image/png", f.read()
+    return None, None
+
+def get_lyrics_data(artist, title, video_id=""):
+    ca, ct = _clean_lrc_q(artist), _clean_lrc_q(title)
+    ckey = f"{ca.lower()}::{ct.lower()}"
+    with db_lock:
+        row = conn.execute("SELECT data_json FROM lyrics_cache WHERE cache_key = ?", (ckey,)).fetchone()
+        if row:
+            try:
+                return json.loads(row[0])
+            except Exception:
+                pass
+
+    res = {"synced": [], "plain": [], "source": "brak"}
+    if _req is not None and ct:
+        try:
+            r = _req.get("https://lrclib.net/api/get", params={"artist_name": ca, "track_name": ct}, timeout=6)
+            items = [r.json()] if r.status_code == 200 else []
+            if not items or (not items[0].get("syncedLyrics") and not items[0].get("plainLyrics")):
+                r2 = _req.get("https://lrclib.net/api/search", params={"q": f"{ca} {ct}"}, timeout=6)
+                if r2.status_code == 200 and r2.json():
+                    items = r2.json()
+            if items:
+                best = items[0]
+                if best.get("syncedLyrics"):
+                    res["synced"] = parse_lrc(best["syncedLyrics"])
+                    res["plain"] = [x["text"] for x in res["synced"]]
+                    res["source"] = "LRCLIB (sync)"
+                elif best.get("plainLyrics"):
+                    res["plain"] = [l.strip() for l in best["plainLyrics"].splitlines() if l.strip()]
+                    res["source"] = "LRCLIB"
+        except Exception:
+            pass
+
+    ytm = get_ytm()
+    if not res["plain"] and ytm is not None and video_id:
+        try:
+            wp = ytm.get_watch_playlist(videoId=video_id, limit=5)
+            lid = wp.get("lyrics")
+            if lid:
+                try:
+                    ly = ytm.get_lyrics(lid, timestamps=True)
+                except TypeError:
+                    ly = ytm.get_lyrics(lid)
+                raw_ly = ly.get("lyrics") if ly else None
+                if isinstance(raw_ly, list) and raw_ly:
+                    synced_yt = []
+                    for item in raw_ly:
+                        txt = getattr(item, "text", None) if not isinstance(item, dict) else item.get("text")
+                        st_ms = getattr(item, "start_time", None) if not isinstance(item, dict) else item.get("start_time")
+                        if txt and str(txt).strip():
+                            t_sec = (float(st_ms) / 1000.0) if st_ms is not None else -1.0
+                            synced_yt.append({"time": t_sec, "text": str(txt).strip()})
+                    if synced_yt:
+                        if any(x["time"] >= 0 for x in synced_yt):
+                            res["synced"] = [x for x in synced_yt if x["time"] >= 0]
+                        res["plain"] = [x["text"] for x in synced_yt]
+                        res["source"] = "YouTube Music (sync)"
+                elif isinstance(raw_ly, str) and raw_ly.strip():
+                    res["plain"] = [l.strip() for l in raw_ly.splitlines() if l.strip()]
+                    res["source"] = "YouTube Music"
+        except Exception:
+            pass
+
+    if res["plain"]:
+        with db_lock:
+            conn.execute(
+                "INSERT OR REPLACE INTO lyrics_cache (cache_key, data_json, ts) VALUES (?, ?, ?)",
+                (ckey, json.dumps(res, ensure_ascii=False), int(time.time()))
+            )
+            conn.commit()
+    return res
+
+
+def translate_lines(lines, target="pl"):
+    if not lines or _req is None:
+        return lines
+    out = []
+    # Tłumaczymy paczkami po 25 linijek, oddzielonych separatorem
+    chunk_size = 25
+    for i in range(0, len(lines), chunk_size):
+        chunk = lines[i : i + chunk_size]
+        joined = "\n".join(chunk)
+        try:
+            r = _req.get(
+                "https://translate.googleapis.com/translate_a/single",
+                params={"client": "gtx", "sl": "auto", "tl": target, "dt": "t", "q": joined},
+                timeout=8
+            )
+            if r.status_code == 200:
+                tr_txt = "".join(seg[0] for seg in r.json()[0] if seg and seg[0])
+                parts = tr_txt.split("\n")
+                if len(parts) == len(chunk):
+                    out.extend([p.strip() for p in parts])
+                    continue
+        except Exception:
+            pass
+        # Fallback po pojedynczym lub oryginale
+        out.extend(chunk)
+    return out
+
+
+def search_ytm_rich(query):
+    ytm = get_ytm()
+    if not ytm or not query:
+        return {"songs": [], "artists": [], "albums": []}
+    songs, artists, albums = [], [], []
+    try:
+        for it in ytm.search(query, filter="songs", limit=15):
+            vid = it.get("videoId")
+            if not vid: continue
+            art = ((it.get("artists") or [{}])[0]).get("name", "Nieznany")
+            th = (it.get("thumbnails") or [{}])[-1].get("url", "")
+            extra = {}
+            if engine.ready and vid in engine.id_to_idx:
+                ix = engine.id_to_idx[vid]
+                extra = {"bpm": round(float(engine.bpm[ix])), "camelot": engine.camelot[ix], "indexed": True}
+            songs.append({
+                "id": vid, "title": it.get("title", ""), "artist": art,
+                "duration": it.get("duration", ""),
+                "thumb": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+                "fallbackThumb": th or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+                **extra
+            })
+    except Exception:
+        pass
+    try:
+        for it in ytm.search(query, filter="artists", limit=6):
+            if it.get("browseId"):
+                artists.append({
+                    "browseId": it["browseId"],
+                    "name": it.get("artist") or it.get("title", ""),
+                    "thumb": (it.get("thumbnails") or [{}])[-1].get("url", ""),
+                })
+    except Exception:
+        pass
+    try:
+        for it in ytm.search(query, filter="albums", limit=6):
+            if it.get("browseId"):
+                albums.append({
+                    "browseId": it["browseId"],
+                    "title": it.get("title", ""),
+                    "artist": ((it.get("artists") or [{}])[0]).get("name", ""),
+                    "year": it.get("year", ""),
+                    "thumb": (it.get("thumbnails") or [{}])[-1].get("url", ""),
+                })
+    except Exception:
+        pass
+    return {"songs": songs, "artists": artists, "albums": albums}
+
+
+_VIEWS_CACHE = {}
+
+def _fmt_views_pl(raw):
+    if raw is None or raw == "":
+        return ""
+    s = str(raw).strip()
+    if s.isdigit():
+        n = int(s)
+        if n >= 1_000_000_000:
+            return f"{n / 1e9:.1f}".replace(".", ",") + " mld wyśw."
+        if n >= 1_000_000:
+            val = f"{n / 1e6:.1f}".replace(".", ",") if n < 10_000_000 else str(round(n / 1e6))
+            return f"{val} mln wyśw."
+        if n >= 1_000:
+            return f"{round(n / 1e3)} tys. wyśw."
+        return f"{n} wyśw."
+    import re as _re
+    m = _re.search(r"([\d.,]+)\s*([BMKbmktT])?", s)
+    if not m:
+        return s
+    num = m.group(1).replace(".", ",")
+    suf = (m.group(2) or "").upper()
+    if suf == "B":
+        return f"{num} mld wyśw."
+    if suf == "M":
+        return f"{num} mln wyśw."
+    if suf == "K":
+        return f"{num} tys. wyśw."
+    return f"{num} wyśw."
+
+def _enrich_views_parallel(ytm, items, limit=25):
+    from concurrent.futures import ThreadPoolExecutor as _TPE
+    need = [t for t in items[:limit] if not t.get("views") and t.get("id")]
+    if not need:
+        return
+    for t in need:
+        if t["id"] in _VIEWS_CACHE:
+            t["views"] = _VIEWS_CACHE[t["id"]]
+    missing = [t for t in need if not t.get("views")]
+    if not missing:
+        return
+    def _fetch_one(vid):
+        try:
+            sg = ytm.get_song(vid)
+            vc = (sg.get("videoDetails") or {}).get("viewCount")
+            if vc:
+                fm = _fmt_views_pl(vc)
+                _VIEWS_CACHE[vid] = fm
+                return vid, fm
+        except Exception:
+            pass
+        return vid, ""
+    try:
+        with _TPE(max_workers=6) as ex:
+            res_map = dict(ex.map(lambda t: _fetch_one(t["id"]), missing, timeout=3.5))
+        for t in missing:
+            if res_map.get(t["id"]):
+                t["views"] = res_map[t["id"]]
+    except Exception:
+        pass
+
+def get_artist_panel(name="", browse_id=""):
+    ytm = get_ytm()
+    if not ytm:
+        return {"error": "Brak ytmusicapi"}
+    bid = browse_id
+    if not bid and name:
+        try:
+            res = ytm.search(name, filter="artists", limit=1)
+            if res and res[0].get("browseId"):
+                bid = res[0]["browseId"]
+        except Exception:
+            pass
+    if not bid:
+        return {"error": "Nie znaleziono profilu wykonawcy"}
+    info = ytm.get_artist(bid)
+    aname = info.get("name") or name
+    cnt, crawled = artist_db_handler("check", aname)
+
+    indexed_cnt = 0
+    if engine.ready:
+        ak = aname.lower()
+        indexed_cnt = sum(1 for m in engine.meta if ak in m.get("artist", "").lower())
+
+    raw_songs = list((info.get("songs") or {}).get("results", []))
+    songs_bid = (info.get("songs") or {}).get("browseId")
+    if songs_bid:
+        try:
+            pl_data = ytm.get_playlist(songs_bid, limit=25)
+            seen_ids = {x.get("videoId") for x in raw_songs if x.get("videoId")}
+            for pt in (pl_data.get("tracks") or []):
+                pvid = pt.get("videoId")
+                if pvid and pvid not in seen_ids:
+                    seen_ids.add(pvid)
+                    raw_songs.append(pt)
+        except Exception:
+            pass
+
+    if len(raw_songs) < 5:
+        try:
+            srch = ytm.search(aname, filter="songs", limit=20)
+            seen_ids = {x.get("videoId") for x in raw_songs if x.get("videoId")}
+            ak_low = aname.lower()
+            for st in (srch or []):
+                svid = st.get("videoId")
+                if not svid or svid in seen_ids:
+                    continue
+                arts = " ".join((a.get("name") or "").lower() for a in (st.get("artists") or []))
+                if ak_low in arts or not arts:
+                    seen_ids.add(svid)
+                    raw_songs.append(st)
+        except Exception:
+            pass
+
+    songs = []
+    for s in raw_songs[:25]:
+        vid = s.get("videoId")
+        if not vid: continue
+        th = (s.get("thumbnails") or [{}])[-1].get("url", "")
+        extra = {}
+        if engine.ready and vid in engine.id_to_idx:
+            ix = engine.id_to_idx[vid]
+            extra = {"bpm": round(float(engine.bpm[ix])), "camelot": engine.camelot[ix], "indexed": True}
+        v_raw = s.get("views") or s.get("plays") or ""
+        songs.append({
+            "id": vid, "title": s.get("title", ""), "artist": aname,
+            "views": _fmt_views_pl(v_raw) if v_raw else "",
+            "thumb": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+            "fallbackThumb": th or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            **extra
+        })
+
+    _enrich_views_parallel(ytm, songs, limit=20)
+
+    albums = []
+    for sec_k in ("albums", "singles"):
+        for alb in (info.get(sec_k) or {}).get("results", [])[:8]:
+            if alb.get("browseId"):
+                albums.append({
+                    "browseId": alb["browseId"], "title": alb.get("title", ""),
+                    "year": alb.get("year", ""),
+                    "thumb": (alb.get("thumbnails") or [{}])[-1].get("url", ""),
+                })
+
+    related = []
+    for r in (info.get("related") or {}).get("results", [])[:8]:
+        if r.get("browseId"):
+            related.append({
+                "browseId": r["browseId"], "name": r.get("title", ""),
+                "thumb": (r.get("thumbnails") or [{}])[-1].get("url", ""),
+            })
+
+    return {
+        "name": aname,
+        "browseId": bid,
+        "subscribers": info.get("subscribers", ""),
+        "description": (info.get("description") or "")[:360],
+        "thumb": (info.get("thumbnails") or [{}])[-1].get("url", ""),
+        "discovered_count": cnt,
+        "threshold": 15,
+        "crawled": crawled,
+        "indexed_count": indexed_cnt,
+        "songs": songs,
+        "albums": albums,
+        "related": related,
+    }
+
+
+def get_album_tracks(browse_id):
+    ytm = get_ytm()
+    if not ytm or not browse_id:
+        return {"tracks": []}
+    adata = ytm.get_album(browse_id)
+    art = ((adata.get("artists") or [{}])[0]).get("name", "")
+    th = (adata.get("thumbnails") or [{}])[-1].get("url", "")
+    tracks = []
+    for tr in adata.get("tracks", []):
+        vid = tr.get("videoId")
+        if not vid: continue
+        extra = {}
+        if engine.ready and vid in engine.id_to_idx:
+            ix = engine.id_to_idx[vid]
+            extra = {"bpm": round(float(engine.bpm[ix])), "camelot": engine.camelot[ix], "indexed": True}
+        v_raw = tr.get("views") or tr.get("plays") or ""
+        tracks.append({
+            "id": vid, "title": tr.get("title", ""), "artist": art or adata.get("title", ""),
+            "duration": tr.get("duration", ""),
+            "views": _fmt_views_pl(v_raw) if v_raw else "",
+            "thumb": f"https://i.ytimg.com/vi/{vid}/maxresdefault.jpg",
+            "fallbackThumb": th or f"https://i.ytimg.com/vi/{vid}/hqdefault.jpg",
+            **extra
+        })
+    _enrich_views_parallel(ytm, tracks, limit=25)
+    return {"title": adata.get("title", ""), "artist": art, "thumb": th, "tracks": tracks}
+
+
+
+def get_analysis_details():
+    st = worker.get_status()
+    pending = worker.get_pending_snapshot(40)
+    recent = list(worker.recent_results)
+    failed = list(worker.failed_items)
+
+    # Jeśli jeszcze nic nie przeliczono w tej sesji, pokaż ostatnie utwory z indeksu + wyniki analiz
+    if len(recent) < 12 and engine.ready:
+        existing_r = {r["id"] for r in recent}
+        with engine_lock:
+            n = len(engine.meta)
+            for idx in range(n - 1, max(-1, n - 25), -1):
+                m = engine.meta[idx]
+                if m["id"] in existing_r:
+                    continue
+                c_num, c_pct = 1, 0
+                if engine.clusters:
+                    cs = [float(np.dot(engine.mert[idx], c)) for c in engine.clusters]
+                    bc = int(np.argmax(cs))
+                    c_num = bc + 1
+                    c_pct = round(max(0.0, min(1.0, cs[bc])) * 100)
+                recent.append({
+                    "id": m["id"],
+                    "title": m["title"],
+                    "artist": m["artist"],
+                    "thumb": m.get("thumb", ""),
+                    "bpm": round(float(engine.bpm[idx]), 1),
+                    "camelot": engine.camelot[idx],
+                    "energy_pct": round(float(engine.energy[idx]) * 100),
+                    "loudness_db": round(float(engine.loudness[idx]), 1),
+                    "popularity_pct": round(float(engine.popularity[idx]) * 100),
+                    "mode": "Indeks PRO" if m.get("is_seed") is False else "Ziarno + Indeks PRO",
+                    "cluster_num": c_num,
+                    "cluster_pct": c_pct,
+                    "time_str": "Indeks",
+                })
+
+    # Statystyki całego indeksu (histogram BPM + Top tonacje Camelota)
+    overview = {"bpm_bins": [], "top_camelots": [], "avg_bpm": 0, "avg_energy_pct": 0, "avg_loudness_db": 0, "clusters_count": len(engine.clusters)}
+    if engine.ready and len(engine.meta) > 0:
+        with engine_lock:
+            bpms = engine.bpm
+            overview["bpm_bins"] = [
+                {"label": "<90", "count": int(np.sum(bpms < 90))},
+                {"label": "90-109", "count": int(np.sum((bpms >= 90) & (bpms < 110)))},
+                {"label": "110-124", "count": int(np.sum((bpms >= 110) & (bpms < 125)))},
+                {"label": "125-139", "count": int(np.sum((bpms >= 125) & (bpms < 140)))},
+                {"label": "140+", "count": int(np.sum(bpms >= 140))},
+            ]
+            cam_map = {}
+            for c in engine.camelot:
+                cam_map[c] = cam_map.get(c, 0) + 1
+            overview["top_camelots"] = [{"code": k, "count": v} for k, v in sorted(cam_map.items(), key=lambda x: x[1], reverse=True)[:6]]
+            overview["avg_bpm"] = round(float(np.mean(bpms)), 1)
+            overview["avg_energy_pct"] = round(float(np.mean(engine.energy)) * 100)
+            overview["avg_loudness_db"] = round(float(np.mean(engine.loudness)), 1)
+
+    # Kandydaci ulubionych wykonawców (próg 15 utworów)
+    art_rows, crawled_set = [], set()
+    try:
+        with db_lock:
+            art_rows = conn.execute(
+            "SELECT artist, COUNT(DISTINCT video_id) AS cnt FROM tracks_cache WHERE skip_early_count = 0 AND artist != '' GROUP BY lower(artist) ORDER BY cnt DESC LIMIT 10"
+        ).fetchall()
+            crawled_set = {r[0] for r in conn.execute("SELECT artist_key FROM favorite_artists WHERE crawled = 1").fetchall()}
+    except Exception:
+        pass
+
+    fav_cands = [
+        {"artist": r[0], "count": r[1], "crawled": r[0].lower().strip() in crawled_set}
+        for r in art_rows
+    ]
+
+    return {
+        "status": st,
+        "pending": pending,
+        "recent_analyzed": recent,
+        "failed": failed,
+        "overview": overview,
+        "favorite_candidates": fav_cands,
+    }
+
+
+
+SESSION_CACHE_PATH = os.path.join(BASE_DIR, "yt_session_cache.json")
+
+def load_session_cache():
+    if os.path.exists(SESSION_CACHE_PATH):
+        try:
+            with open(SESSION_CACHE_PATH, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def save_session_cache(data):
+    with open(SESSION_CACHE_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False)
+    return True
+
+def get_stats():
+    with db_lock:
+        total_events = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        total_tracks = conn.execute("SELECT COUNT(*) FROM tracks_cache").fetchone()[0]
+        skips = conn.execute("SELECT COUNT(*) FROM events WHERE event_type IN ('skip_early', 'skip_mid')").fetchone()[0]
+        plays = conn.execute("SELECT COUNT(*) FROM events WHERE event_type = 'play_start'").fetchone()[0]
+        completions = conn.execute("SELECT COUNT(*) FROM events WHERE event_type IN ('complete', 'skip_late')").fetchone()[0]
+        recent = [
+            dict(r)
+            for r in conn.execute(
+                "SELECT ts, hour, event_type, title, artist, round(position_sec, 1) AS pos, weight FROM events ORDER BY id DESC LIMIT 8"
+            ).fetchall()
+        ]
+    skip_rate = round((skips / plays) * 100, 1) if plays > 0 else 0.0
+    return {
+        "total_events": total_events,
+        "total_tracks": total_tracks,
+        "index_tracks": len(engine.meta) if engine.ready else 0,
+        "engine_mode": "PRO (MERT-330M + MERIT + Camelot)" if engine.ready else "Faza 1 (tylko SQLite)",
+        "plays": plays,
+        "completions": completions,
+        "skip_rate": skip_rate,
+        "seeds_ready": os.path.exists(SEEDS_PATH),
+        "recent_events": recent,
+        "phase5": get_phase5_metrics(),
+        "worker_status": worker.get_status(),
+    }
+
+
+
+def get_time_bucket(h=None):
+    if h is None:
+        h = datetime.now().hour
+    if 5 <= h <= 10:
+        return "rano", (5, 6, 7, 8, 9, 10)
+    if 11 <= h <= 16:
+        return "dzien", (11, 12, 13, 14, 15, 16)
+    if 17 <= h <= 21:
+        return "wieczor", (17, 18, 19, 20, 21)
+    return "noc", (22, 23, 0, 1, 2, 3, 4)
+
+
+def parse_prompt_intent(prompt_text, engine_obj):
+    txt = str(prompt_text or "").strip().lower()
+    res = {
+        "active": bool(txt),
+        "bpm_mult": 1.0,
+        "energy_delta": 0.0,
+        "w_mert": 0.45,
+        "w_tim": 0.20,
+        "w_rhy": 0.15,
+        "w_mel": 0.10,
+        "w_mulan": 0.10,
+        "q_prompt_mert": None,
+        "meta_bonus": np.zeros(len(engine_obj.meta), dtype=np.float32),
+        "tags": [],
+    }
+    if not txt:
+        return res
+
+    # Tempo
+    if any(w in txt for w in ("szyb", "fast", "workout", "bieg", "cardio", "tempo+", "club", "klub", "rave")):
+        res["bpm_mult"] = 1.14
+        res["tags"].append("szybciej")
+    elif any(w in txt for w in ("woln", "spokoj", "slow", "sen", "sleep", "chill", "relaks", "wycisz")):
+        res["bpm_mult"] = 0.86
+        res["tags"].append("wolniej")
+
+    # Energia
+    if any(w in txt for w in ("mocn", "energi", "ogien", "bas", "bass", "hard", "ciezk", "ciężk", "workout", "rave")):
+        res["energy_delta"] += 0.24
+        res["tags"].append("energia+")
+    if any(w in txt for w in ("spokoj", "cich", "chill", "relaks", "sen", "ambient", "wycisz", "soft", "delikat")):
+        res["energy_delta"] -= 0.26
+        res["tags"].append("wyciszenie")
+
+    # Wokal vs Instrumental (przesuwamy wagi MERIT)
+    if any(w in txt for w in ("bez wokal", "instrumental", "no vocal", "tylko bit", "bez slow", "bez słów")):
+        res["w_mel"] = 0.03
+        res["w_rhy"] = 0.24
+        res["w_tim"] = 0.28
+        res["tags"].append("instrumental")
+    elif any(w in txt for w in ("wokal", "vocal", "spiew", "śpiew", "tekst")):
+        res["w_mel"] = 0.24
+        res["w_tim"] = 0.14
+        res["tags"].append("wokal")
+
+    # Dopasowanie słów kluczowych do metadanych (gatunek, rok, klimat) + wektorowe przyciąganie MERT
+    stop = {"bez", "wokal", "wokalu", "szybciej", "szybszy", "wolniej", "spokojniej", "wiecej", "więcej", "mniej", "cos", "coś", "jak", "ale", "pod", "lata"}
+    tokens = [t.strip(",.;!?") for t in txt.split() if len(t.strip(",.;!?")) >= 3 and t.strip(",.;!?") not in stop]
+    matched_idxs = []
+    if tokens:
+        for i, m in enumerate(engine_obj.meta):
+            hay = f"{m.get('title','')} {m.get('artist','')} {m.get('genre','')} {m.get('year','')}".lower()
+            hits = sum(1 for tok in tokens if tok in hay)
+            if hits > 0:
+                res["meta_bonus"][i] = min(0.45, 0.25 * hits)
+                matched_idxs.append(i)
+    if matched_idxs:
+        pm = engine_obj.mert[matched_idxs].mean(axis=0)
+        nm = np.linalg.norm(pm)
+        if nm > 1e-6:
+            res["q_prompt_mert"] = pm / nm
+            res["tags"].append(f"dopasowano {len(matched_idxs)} wzorcow")
+    return res
+
+def _build_play_signals_and_markov(limit_plays=80):
+    with db_lock:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT ts, hour, event_type, video_id, artist, COALESCE(play_id, '') AS play_id FROM events WHERE video_id != '' ORDER BY id DESC LIMIT 260"
+        ).fetchall()]
+    rows.reverse()
+    groups, by_pid, legacy = [], {}, {}
+    for r in rows:
+        pid, vid, ts, et = r["play_id"], r["video_id"], r["ts"], r["event_type"]
+        if pid:
+            g = by_pid.get(pid)
+            if g is None:
+                g = {"video_id": vid, "artist": r["artist"] or "", "ts": ts, "hour": r["hour"], "evs": set()}
+                by_pid[pid] = g
+                groups.append(g)
+        else:
+            g = legacy.get(vid)
+            if g is None or et in ("play_start", "manual_play") or (ts - g["ts"] > 900):
+                g = {"video_id": vid, "artist": r["artist"] or "", "ts": ts, "hour": r["hour"], "evs": set()}
+                legacy[vid] = g
+                groups.append(g)
+        if r["artist"]:
+            g["artist"] = r["artist"]
+        if ts >= g["ts"]:
+            g["ts"], g["hour"] = ts, r["hour"]
+        g["evs"].add(et)
+
+    chron = []
+    for g in groups:
+        evs = g["evs"]
+        is_exp = bool(evs & {"manual_play", "queue_add", "seek_back"})
+        if "skip_dislike" in evs: out, w = "skip_dislike", -1.40
+        elif "skip_mood" in evs: out, w = "skip_mood", -1.15
+        elif "skip_early" in evs: out, w = "skip_early", -0.90
+        elif "skip_mid" in evs: out, w = "skip_mid", -0.35
+        else:
+            w = 0.0
+            if "manual_play" in evs: w += 1.25
+            if "queue_add" in evs: w += 0.90
+            if "seek_back" in evs: w += 1.10
+            if "complete" in evs: w += 0.90
+            elif "skip_late" in evs: w += 0.50
+            if w == 0.0 and "play_start" in evs: w = 0.08
+            w = min(1.85, w)
+            out = "complete" if "complete" in evs else ("skip_late" if "skip_late" in evs else "play_start")
+        chron.append({"video_id": g["video_id"], "artist": g["artist"], "ts": g["ts"], "hour": g["hour"], "outcome": out, "weight": w, "is_explicit": is_exp})
+
+    markov = {}
+    for i in range(len(chron) - 1):
+        a, b = chron[i], chron[i + 1]
+        if a["video_id"] == b["video_id"] or (b["ts"] - a["ts"] > 900) or a["weight"] <= 0.15:
+            continue
+        delta = 0.09 if b["weight"] >= 0.45 else (-0.22 if b["outcome"] in ("skip_early", "skip_dislike") else 0.0)
+        if delta != 0.0:
+            row = markov.setdefault(a["video_id"], {})
+            row[b["video_id"]] = max(-0.35, min(0.18, row.get(b["video_id"], 0.0) + delta))
+
+    return list(reversed(chron))[:limit_plays], markov
+
+
+def recommend_pro(payload: dict):
+    excluded_ids = set(payload.get("recent_ids") or []) | set(payload.get("played_ids") or []) | set(payload.get("queued_ids") or [])
+    current_id = str(payload.get("current_id") or "")
+    current_artist = str(payload.get("current_artist") or "").lower().strip()
+    trans_from_id = str(payload.get("transition_from_id") or current_id)
+    rejected_id = str(payload.get("rejected_id") or "")
+    skip_trigger = str(payload.get("skip_trigger") or "")
+    if current_id: excluded_ids.add(current_id)
+    if rejected_id: excluded_ids.add(rejected_id)
+
+    recent_artists = [str(a).lower().strip() for a in (payload.get("recent_artists") or []) if str(a).strip()]
+    if not recent_artists and current_artist:
+        recent_artists = [current_artist]
+
+    discovery = int(payload.get("discovery") or 45)
+    energy_slider = int(payload.get("energy") or 65)
+    bpm_match = int(payload.get("bpm_match") or 80)
+    prompt_text = str(payload.get("prompt") or "").strip()
+    limit = max(1, min(24, int(payload.get("limit") or 6)))
+
+    bucket_name, bucket_hours = get_time_bucket()
+    placeholders = ",".join("?" for _ in bucket_hours)
+    now = int(time.time())
+
+    with db_lock:
+        cache_rows = {r["video_id"]: dict(r) for r in conn.execute("SELECT * FROM tracks_cache").fetchall()}
+        time_events = [
+            dict(r) for r in conn.execute(
+                f"SELECT video_id, weight FROM events WHERE hour IN ({placeholders}) AND video_id != '' AND event_type != 'skip_mood' AND weight != 0 ORDER BY id DESC LIMIT 30",
+                bucket_hours
+            ).fetchall()
+        ]
+        recent_plays_count = conn.execute(
+            "SELECT COUNT(*) FROM events WHERE event_type = 'play_start' AND ts > ?", (now - 5400,)
+        ).fetchone()[0]
+
+    play_signals, markov = _build_play_signals_and_markov(80)
+    n = len(engine.meta)
+    curr_idx = engine.id_to_idx.get(current_id)
+    intent = parse_prompt_intent(prompt_text, engine)
+    if "bez wokal" in prompt_text.lower() or "instrumental" in prompt_text.lower():
+        intent["w_mel"] = 0.08
+
+    q_session = np.zeros(engine.mert.shape[1], dtype=np.float32)
+    q_long = np.zeros(engine.mert.shape[1], dtype=np.float32)
+    q_mel = np.zeros(engine.mel.shape[1], dtype=np.float32) if engine.mel is not None else None
+    q_rhy = np.zeros(engine.rhy.shape[1], dtype=np.float32) if engine.rhy is not None else None
+    q_tim = np.zeros(engine.tim.shape[1], dtype=np.float32) if engine.tim is not None else None
+    q_mu = np.zeros(engine.mulan.shape[1], dtype=np.float32) if engine.has_mulan else None
+
+    sess_pos_idxs, neg_vecs, neg_weights = [], [], []
+    sess_skip_excl = set()
+    curr_is_rejected = bool(current_id and current_id == rejected_id and skip_trigger in ("skip_mood", "skip_dislike", "skip_early"))
+
+    if curr_idx is not None and not curr_is_rejected:
+        q_session += 1.10 * engine.mert[curr_idx]
+        if q_mel is not None: q_mel += 1.10 * engine.mel[curr_idx]
+        if q_rhy is not None: q_rhy += 1.10 * engine.rhy[curr_idx]
+        if q_tim is not None: q_tim += 1.10 * engine.tim[curr_idx]
+        if q_mu is not None: q_mu += 1.10 * engine.mulan[curr_idx]
+        sess_pos_idxs.append(curr_idx)
+
+    if rejected_id:
+        sess_skip_excl.add(rejected_id)
+        rj_ix = engine.id_to_idx.get(rejected_id)
+        if rj_ix is not None:
+            neg_vecs.append(engine.mert[rj_ix])
+            neg_weights.append(1.15 if skip_trigger == "skip_mood" else (1.25 if skip_trigger == "skip_dislike" else 0.90))
+
+    pos_cnt = 0
+    for ps in play_signals:
+        age_sec = max(0, now - ps["ts"])
+        if age_sec < 3600 and ps["outcome"] in ("skip_mood", "skip_early", "skip_dislike"):
+            sess_skip_excl.add(ps["video_id"])
+        ix = engine.id_to_idx.get(ps["video_id"])
+        if ix is None:
+            continue
+        if ps["weight"] < 0 and age_sec <= 2700 and len(neg_vecs) < 6 and ps["video_id"] != rejected_id:
+            neg_vecs.append(engine.mert[ix])
+            neg_weights.append(abs(ps["weight"]) * math.exp(-(age_sec / 60.0) / 25.0))
+        elif ps["weight"] > 0.12:
+            lw = ps["weight"] * (1.25 if ps["is_explicit"] else 0.85)
+            q_long += lw * engine.mert[ix]
+            if age_sec <= 5400 and pos_cnt < 14 and ps["video_id"] not in (rejected_id, current_id):
+                sw = ps["weight"] * math.exp(-(age_sec / 60.0) / 35.0)
+                q_session += sw * engine.mert[ix]
+                if q_mel is not None: q_mel += sw * engine.mel[ix]
+                if q_rhy is not None: q_rhy += sw * engine.rhy[ix]
+                if q_tim is not None: q_tim += sw * engine.tim[ix]
+                if q_mu is not None: q_mu += sw * engine.mulan[ix]
+                if len(sess_pos_idxs) < 4: sess_pos_idxs.append(ix)
+                pos_cnt += 1
+
+    if not intent["active"] and len(sess_pos_idxs) >= 2:
+        def _coh(mat):
+            if mat is None: return 0.0
+            vals = [float(np.dot(mat[sess_pos_idxs[a]], mat[sess_pos_idxs[b]])) for a in range(len(sess_pos_idxs)) for b in range(a + 1, len(sess_pos_idxs))]
+            return sum(vals) / max(1, len(vals))
+        e_tim = 0.20 * math.exp(_coh(engine.tim) / 0.18)
+        e_rhy = 0.15 * math.exp(_coh(engine.rhy) / 0.18)
+        e_mel = 0.10 * math.exp(_coh(engine.mel) / 0.18)
+        sc = 0.45 / (e_tim + e_rhy + e_mel + 1e-6)
+        intent["w_tim"], intent["w_rhy"], intent["w_mel"] = e_tim * sc, e_rhy * sc, e_mel * sc
+
+    q_time = np.zeros(engine.mert.shape[1], dtype=np.float32)
+    time_energies = []
+    for tev in time_events:
+        tidx = engine.id_to_idx.get(tev["video_id"])
+        if tidx is not None:
+            tw = max(-1.0, min(2.0, float(tev["weight"])))
+            q_time += tw * engine.mert[tidx]
+            if tw > 0: time_energies.append(float(engine.energy[tidx]))
+
+    def norm_v(v):
+        if v is None: return None
+        nm = float(np.linalg.norm(v))
+        return (v / nm) if nm > 1e-6 else None
+
+    curr_cluster_idx = 0
+    s_norm = float(np.linalg.norm(q_session))
+    if s_norm > 1e-5:
+        q_mert = q_session / s_norm
+        curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
+        q_mert = 0.84 * q_mert + 0.16 * engine.clusters[curr_cluster_idx]
+        if np.linalg.norm(q_long) > 1e-5: q_mert = 0.85 * q_mert + 0.15 * norm_v(q_long)
+        if np.linalg.norm(q_time) > 1e-5: q_mert = 0.88 * q_mert + 0.12 * norm_v(q_time)
+    elif np.linalg.norm(q_long) > 1e-5:
+        q_mert = norm_v(q_long)
+        curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
+    elif np.linalg.norm(q_time) > 1e-5:
+        q_mert = norm_v(q_time)
+    else:
+        curr_cluster_idx = random.randrange(len(engine.clusters))
+        q_mert = engine.clusters[curr_cluster_idx].copy()
+
+    if skip_trigger == "skip_mood" and len(engine.clusters) >= 2 and curr_is_rejected:
+        q_mert = 0.65 * norm_v(q_mert) + 0.35 * engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)]
+    if intent["q_prompt_mert"] is not None:
+        q_mert = 0.60 * norm_v(q_mert) + 0.40 * intent["q_prompt_mert"]
+    q_mert = norm_v(q_mert)
+
+    if neg_vecs:
+        q_anchor = q_mert.copy()
+        for nv, nw in zip(neg_vecs, neg_weights):
+            proj = max(0.0, float(np.dot(nv, q_anchor)))
+            v_diff = nv - proj * q_anchor
+            dn = float(np.linalg.norm(v_diff))
+            if dn > 1e-6:
+                q_mert = q_mert - (0.24 * nw) * (v_diff / dn)
+        q_mert = norm_v(q_mert)
+
+    q_mel, q_rhy, q_tim, q_mu = norm_v(q_mel), norm_v(q_rhy), norm_v(q_tim), norm_v(q_mu)
+
+    audio_sim = intent["w_mert"] * (engine.mert @ q_mert)
+    used_w = intent["w_mert"]
+    if s_norm > 1e-5:
+        if q_tim is not None: audio_sim += intent["w_tim"] * (engine.tim @ q_tim); used_w += intent["w_tim"]
+        if q_rhy is not None: audio_sim += intent["w_rhy"] * (engine.rhy @ q_rhy); used_w += intent["w_rhy"]
+        if q_mel is not None: audio_sim += intent["w_mel"] * (engine.mel @ q_mel); used_w += intent["w_mel"]
+        if q_mu is not None: audio_sim += intent["w_mulan"] * (engine.mulan @ q_mu); used_w += intent["w_mulan"]
+    audio_sim = audio_sim / used_w + intent["meta_bonus"]
+
+    for nv, nw in zip(neg_vecs, neg_weights):
+        sim_n = engine.mert @ nv
+        ov = np.maximum(0.0, sim_n - 0.70) / 0.30
+        audio_sim -= (ov ** 2) * 0.62 * nw
+
+    base_energy = (energy_slider / 100.0) + intent["energy_delta"]
+    if time_energies and not intent["active"]:
+        base_energy = 0.85 * base_energy + 0.15 * float(np.mean(time_energies))
+    base_energy = float(max(0.05, min(0.98, base_energy)))
+
+    d_norm = discovery / 100.0
+    dj_w = (bpm_match / 100.0) * 0.28
+    fit = np.full(n, -999.0, dtype=np.float32)
+
+    for i in range(n):
+        vid = engine.meta[i]["id"]
+        if vid in excluded_ids or vid in sess_skip_excl:
+            continue
+        cr = cache_rows.get(vid)
+        if cr and (cr.get("cooldown_until") or 0) > now:
+            continue
+        pop = float(engine.popularity[i])
+        p_cnt = cr["play_count"] if cr else 0
+        s_cnt = cr["skip_early_count"] if cr else 0
+        last_ts = cr["last_played_ts"] if cr else 0
+        taste_raw = float(cr["taste_score"]) if cr else 0.0
+        taste_sat = math.tanh(taste_raw / 12.0)
+
+        redisc, fatigue = 0.0, 0.0
+        if last_ts > 0:
+            hrs = max(0.0, (now - last_ts) / 3600.0)
+            if hrs < 0.75: fatigue = 4.0
+            elif hrs < 72.0: fatigue = 1.40 * math.exp(-hrs / 8.0) + 0.35 * math.exp(-hrs / 48.0)
+            if taste_raw >= 6.0 and hrs > 336.0: redisc = 0.14
+            if s_cnt > 0: fatigue += 0.26 * min(3, s_cnt) * math.exp(-hrs / 96.0)
+        elif s_cnt > 0:
+            fatigue += 0.20 * min(3, s_cnt)
+
+        if d_norm >= 0.5:
+            k = (d_norm - 0.5) * 2.0
+            disc_sc = (0.22 * k / (1.0 + p_cnt)) - 0.26 * k * pop - (0.24 * k if engine.is_seed[i] else 0.0)
+        else:
+            k = (0.5 - d_norm) * 2.0
+            disc_sc = (0.28 * k if engine.is_seed[i] else 0.0) + 0.16 * k * max(0.0, taste_sat)
+
+        fit[i] = float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc - fatigue
+
+    alt_cluster = engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)] if len(engine.clusters) >= 2 else None
+    order = np.argsort(fit)[::-1]
+    cand_pool = [int(i) for i in order[:(n if n <= 400 else 140)] if fit[i] > -500]
+    if alt_cluster is not None and n > 400:
+        in_p = set(cand_pool)
+        br_sc = np.where(fit > -500, 0.50 * fit + 0.50 * (engine.mert @ alt_cluster), -999.0)
+        for ix in np.argsort(br_sc)[::-1]:
+            ix = int(ix)
+            if fit[ix] <= -500: break
+            if ix not in in_p:
+                cand_pool.append(ix)
+                in_p.add(ix)
+                if len(cand_pool) >= 170: break
+
+    wave_std = [-0.04, 0.0, 0.11, 0.08, 0.02, -0.09]
+    wave_night = [-0.03, -0.05, -0.02, -0.06, -0.08, -0.04]
+    wave_work = [0.02, 0.06, 0.10, 0.12, 0.07, 0.01]
+    pt_low = prompt_text.lower()
+    active_wave = wave_work if any(w in pt_low for w in ("workout", "szyb", "energi")) else (wave_night if (bucket_name == "noc" or any(w in pt_low for w in ("sen", "chill", "relaks"))) else wave_std)
+
+    start_prev = engine.id_to_idx.get(trans_from_id) if (trans_from_id and trans_from_id != rejected_id) else None
+    beams = [{"path": [], "arts": [], "prev": start_prev, "score": 0.0}]
+
+    for step_idx in range(limit):
+        w_pos = (recent_plays_count + step_idx) % 6
+        step_eng = float(max(0.05, min(0.98, base_energy + active_wave[w_pos])))
+        is_bridge = (w_pos == 5 and alt_cluster is not None and not intent["active"])
+        next_beams = []
+        for b in beams:
+            for idx in cand_pool:
+                if idx in b["path"]:
+                    continue
+                anchor = float(fit[idx])
+                if is_bridge:
+                    anchor = 0.62 * anchor + 0.38 * float(np.dot(engine.mert[idx], alt_cluster))
+                trans_sc = 0.0
+                if b["prev"] is not None:
+                    p_ix = b["prev"]
+                    dj_tr = 0.55 * engine.camelot_score(engine.camelot[p_ix], engine.camelot[idx]) + 0.45 * engine.bpm_score(float(engine.bpm[p_ix]) * intent["bpm_mult"], float(engine.bpm[idx]))
+                    tim_c = float(np.dot(engine.tim[p_ix], engine.tim[idx])) if engine.tim is not None else float(np.dot(engine.mert[p_ix], engine.mert[idx]))
+                    rhy_c = float(np.dot(engine.rhy[p_ix], engine.rhy[idx])) if engine.rhy is not None else float(np.dot(engine.mert[p_ix], engine.mert[idx]))
+                    trans_sc = dj_w * dj_tr + 0.14 * (0.60 * tim_c + 0.40 * rhy_c)
+                    trans_sc += markov.get(engine.meta[p_ix]["id"], {}).get(engine.meta[idx]["id"], 0.0)
+                eng_sc = 1.0 - min(1.0, abs(float(engine.energy[idx]) - step_eng) * 1.45)
+
+                cand_art = engine.meta[idx]["artist"].lower().strip()
+                art_pen, dist = 0.0, 1
+                if cand_art:
+                    for pa in reversed(b["arts"]):
+                        if dist > 8: break
+                        if cand_art == pa:
+                            art_pen = max(art_pen, 0.85 if dist == 1 else 0.65 / dist)
+                        dist += 1
+                    if art_pen == 0.0:
+                        for ra in recent_artists:
+                            if dist > 9: break
+                            if cand_art == ra:
+                                art_pen = max(art_pen, 0.85 if dist == 1 else 0.65 / dist)
+                                break
+                            dist += 1
+                mmr_pen = 0.18 * max(float(np.dot(engine.mert[idx], engine.mert[p])) for p in b["path"]) if b["path"] else 0.0
+                next_beams.append({
+                    "path": b["path"] + [idx],
+                    "arts": b["arts"] + [cand_art],
+                    "prev": idx,
+                    "score": b["score"] + anchor + trans_sc + 0.20 * eng_sc - art_pen - mmr_pen,
+                })
+        if not next_beams:
+            break
+        next_beams.sort(key=lambda x: x["score"], reverse=True)
+        beams = next_beams[:4]
+
+    best_path = beams[0]["path"] if beams else []
+    picked, prev_r = [], start_prev
+    for step_idx, best_i in enumerate(best_path):
+        m = engine.meta[best_i]
+        w_pos = (recent_plays_count + step_idx) % 6
+        step_eng = float(max(0.05, min(0.98, base_energy + active_wave[w_pos])))
+        is_bridge = (w_pos == 5 and alt_cluster is not None and not intent["active"])
+        bpm_txt = f"{round(float(engine.bpm[best_i]))} BPM · {engine.camelot[best_i]}"
+        sim_pct = int(max(50, min(99, round(float(audio_sim[best_i]) * 100))))
+        cam_p = engine.camelot_score(engine.camelot[prev_r], engine.camelot[best_i]) if prev_r is not None else 0.5
+        if is_bridge and cam_p >= 0.80: reason = f"Most harmoniczny · {bpm_txt} · {bucket_name}"
+        elif intent["active"]: reason = f"Filtr AI · {bpm_txt} · {sim_pct}%"
+        elif prev_r is not None and cam_p >= 0.85 and bpm_match >= 40: reason = f"{bpm_txt} (płynne przejście) · {sim_pct}%"
+        elif d_norm >= 0.65 and not engine.is_seed[best_i]: reason = f"{bpm_txt} · nisza ({bucket_name}) · {sim_pct}%"
+        else: reason = f"{bpm_txt} · fala {int(step_eng * 100)}% · {sim_pct}%"
+        prev_r = best_i
+        picked.append({
+            "id": m["id"], "title": m["title"], "artist": m["artist"],
+            "thumb": m.get("thumb") or f"https://i.ytimg.com/vi/{m['id']}/maxresdefault.jpg",
+            "fallbackThumb": f"https://i.ytimg.com/vi/{m['id']}/hqdefault.jpg",
+            "reason": reason, "target_volume": engine.target_volume(engine.loudness[best_i]),
+        })
+    return {"tracks": picked, "engine": f"pro-v5-{bucket_name}", "time_bucket": bucket_name}
+
+
+def recommend_faza1_fallback(payload: dict):
+    recent_ids = set(payload.get("recent_ids") or [])
+    current_artist = str(payload.get("current_artist") or "").lower()
+    discovery = int(payload.get("discovery") or 45)
+    limit = int(payload.get("limit") or 5)
+
+    with db_lock:
+        rows = [dict(r) for r in conn.execute("SELECT * FROM tracks_cache WHERE skip_early_count < 2").fetchall()]
+    candidates = [r for r in rows if r["video_id"] not in recent_ids] or rows
+    now = int(time.time())
+    scored = []
+    for r in candidates:
+        sc = (1.0 / (1.0 + r["play_count"])) * (discovery / 25.0) + (r["taste_score"] * 0.5) * ((100 - discovery) / 60.0)
+        if 0 < now - r["last_played_ts"] < 1800:
+            sc -= 3.0
+        scored.append((sc + random.uniform(0, 0.35), r))
+    scored.sort(key=lambda x: x[0], reverse=True)
+
+    picked, used_artists = [], ({current_artist} if current_artist else set())
+    for _, r in scored:
+        art = r["artist"].lower()
+        if art in used_artists and len(candidates) > limit * 2:
+            continue
+        used_artists.add(art)
+        picked.append({
+            "id": r["video_id"], "title": r["title"], "artist": r["artist"],
+            "thumb": r["thumb"] or f"https://i.ytimg.com/vi/{r['video_id']}/maxresdefault.jpg",
+            "fallbackThumb": r["fallback_thumb"] or f"https://i.ytimg.com/vi/{r['video_id']}/hqdefault.jpg",
+            "reason": "Z lokalnej bazy (wgraj music_index.npz z Kaggle dla trybu PRO)",
+        })
+        if len(picked) >= limit:
+            break
+    return {"tracks": picked, "engine": "faza1-fallback"}
+
+
+class PulseHandler(SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def send_json(self, data, status=200):
+        body = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        return json.loads(self.rfile.read(length).decode("utf-8")) if length > 0 else {}
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+        if path == "/api/health":
+            return self.send_json({"ok": True, "pro_ready": engine.ready, "index_tracks": len(engine.meta)})
+        
+        if path == "/api/local-tracks":
+            return self.send_json({"tracks": list_local_audio()})
+        if path == "/api/local-file":
+            qs = parse_qs(urlparse(self.path).query)
+            fpath = os.path.realpath((qs.get("path") or [""])[0])
+            allowed = any(os.path.isdir(d) and fpath.startswith(os.path.realpath(d)) for d in MUSIC_DIRS)
+            if not allowed or not os.path.isfile(fpath):
+                return self.send_json({"error": "Not found"}, status=404)
+            mime = mimetypes.guess_type(fpath)[0] or "audio/mpeg"
+            size = os.path.getsize(fpath)
+            range_hdr = self.headers.get("Range")
+            if range_hdr and range_hdr.startswith("bytes="):
+                pts = range_hdr.replace("bytes=", "").split("-")
+                start = int(pts[0]) if pts[0] else 0
+                end = int(pts[1]) if len(pts) > 1 and pts[1] else size - 1
+                end = min(end, size - 1)
+                length = max(0, end - start + 1)
+                self.send_response(206)
+                self.send_header("Content-Type", mime)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                self.send_header("Content-Length", str(length))
+                self.end_headers()
+                with open(fpath, "rb") as f:
+                    f.seek(start)
+                    self.wfile.write(f.read(length))
+            else:
+                self.send_response(200)
+                self.send_header("Content-Type", mime)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(size))
+                self.end_headers()
+                with open(fpath, "rb") as f:
+                    self.wfile.write(f.read())
+            return
+
+        if path == "/api/recap":
+            qs = parse_qs(urlparse(self.path).query)
+            per = (qs.get("period") or ["week"])[0]
+            return self.send_json(get_recap(per))
+        
+        if path == "/api/analysis-details":
+            try:
+                return self.send_json(get_analysis_details())
+            except Exception as e:
+                add_log("ERR", f"analysis-details blad: {e}")
+                return self.send_json({"error": str(e)}, status=500)
+        if path == "/api/worker-status":
+            return self.send_json(worker.get_status())
+        
+        if path == "/api/thumb":
+            qs = parse_qs(urlparse(self.path).query)
+            vid = (qs.get("id") or [""])[0]
+            u = (qs.get("u") or [""])[0]
+            mime, data = fetch_thumb_bytes(vid, u)
+            if not data:
+                return self.send_json({"error": "No thumb"}, status=404)
+            self.send_response(200)
+            self.send_header("Content-Type", mime)
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/lyrics":
+            qs = parse_qs(urlparse(self.path).query)
+            return self.send_json(get_lyrics_data((qs.get("artist") or [""])[0], (qs.get("title") or [""])[0], (qs.get("video_id") or [""])[0]))
+        if path == "/api/search-ytm":
+            qs = parse_qs(urlparse(self.path).query)
+            return self.send_json(search_ytm_rich((qs.get("q") or [""])[0]))
+        if path == "/api/artist":
+            qs = parse_qs(urlparse(self.path).query)
+            return self.send_json(get_artist_panel((qs.get("name") or [""])[0], (qs.get("browse_id") or [""])[0]))
+        if path == "/api/album":
+            qs = parse_qs(urlparse(self.path).query)
+            return self.send_json(get_album_tracks((qs.get("browse_id") or [""])[0]))
+
+        if path == "/api/session-cache":
+            return self.send_json(load_session_cache())
+        if path == "/api/stats":
+            return self.send_json(get_stats())
+        if path == "/api/logs":
+            with LOG_LOCK:
+                lines = list(LOG_BUF)
+            return self.send_json({"lines": lines})
+        if path == "/api/reload-index":
+            ok = engine.load()
+            return self.send_json({"ok": ok, "index_tracks": len(engine.meta)})
+        if path == "/api/seeds":
+            if os.path.exists(SEEDS_PATH):
+                with open(SEEDS_PATH, "r", encoding="utf-8") as f:
+                    return self.send_json(json.load(f))
+            return self.send_json({"tracks": [], "total_tracks": 0})
+        super().do_GET()
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+        try:
+            payload = self.read_json()
+        except Exception as e:
+            return self.send_json({"error": str(e)}, status=400)
+        if path == "/api/event":
+            record_event(payload)
+            if payload.get('event_type') != 'play_start':
+                add_log('EVENT', f"{payload.get('event_type')} - {payload.get('title') or (payload.get('meta') or {}).get('query', '')} ({round(float(payload.get('position_sec') or 0), 1)}s)")
+            return self.send_json({"ok": True, "stats": get_stats()})
+        if path == "/api/seeds":
+            res = save_seeds(payload)
+            return self.send_json({"ok": True, "total_tracks": res["total_tracks"]})
+        if path == "/api/logs/clear":
+            with LOG_LOCK:
+                LOG_BUF.clear()
+                open(LOG_PATH, "w", encoding="utf-8").close()
+            add_log("SYS", "Wyczyszczono logi")
+            return self.send_json({"ok": True})
+        if path == "/api/worker/flush":
+            with engine_lock:
+                if engine.ready:
+                    engine._build_taste_clusters()
+                    worker._persist()
+            return self.send_json({"ok": True, "clusters": len(engine.clusters)})
+        if path == "/api/session-cache":
+            save_session_cache(payload)
+            return self.send_json({"ok": True})
+        if path == "/api/session-cache/clear":
+            if os.path.exists(SESSION_CACHE_PATH): os.remove(SESSION_CACHE_PATH)
+            return self.send_json({"ok": True})
+        if path == "/api/worker-config":
+            worker.update_config(payload.get("battery_pct"), payload.get("charging"), payload.get("min_battery_pct"), payload.get("batch_size"), payload.get("continuous"))
+            return self.send_json({"ok": True, "stats": get_stats()})
+        if path == "/api/discover-now":
+            added = worker.smart_discover(payload.get("seed"), int(payload.get("count")) if payload.get("count") else None)
+            return self.send_json({"ok": True, "queued": added, "stats": get_stats()})
+        if path == "/api/ab-test":
+            return self.send_json(generate_ab_test(payload))
+        if path == "/api/ab-vote":
+            return self.send_json({"ok": True, "phase5": save_ab_vote(payload)})
+        
+        if path == "/api/translate":
+            return self.send_json({"translated": translate_lines(payload.get("lines") or [], payload.get("target") or "pl")})
+        if path == "/api/artist/analyze-all":
+            aname = str(payload.get("name") or "")
+            bid = str(payload.get("browse_id") or "")
+            threading.Thread(target=worker.crawl_full_artist_library, args=(aname, bid), daemon=True).start()
+            return self.send_json({"ok": True})
+        if path == "/api/queue/save":
+            q_tracks = payload.get("tracks") or []
+            q_name = str(payload.get("name") or f"Kolejka {datetime.now().strftime('%d.%m %H:%M')}")
+            with db_lock:
+                conn.execute("INSERT INTO saved_queues (ts, name, tracks_json) VALUES (?, ?, ?)", (int(time.time()), q_name, json.dumps(q_tracks, ensure_ascii=False)))
+                conn.commit()
+            add_log("SYS", f"Zapisano kolejke: {q_name} ({len(q_tracks)} utw.)")
+            return self.send_json({"ok": True, "name": q_name})
+
+        if path == "/api/recommend":
+            if engine.ready:
+                res_pro = recommend_pro(payload)
+                add_log('AI', f"Rekomendacja PRO: dobrano {len(res_pro.get('tracks', []))} utw. (nisza={payload.get('discovery')}%, eng={payload.get('energy')}%, bpm={payload.get('bpm_match')}%)")
+                return self.send_json(res_pro)
+            res_f1 = recommend_faza1_fallback(payload)
+            add_log('AI', f"Rekomendacja Faza 1: dobrano {len(res_f1.get('tracks', []))} utw.")
+            return self.send_json(res_f1)
+        self.send_json({"error": "Not found"}, status=404)
+
+
+
+def get_taste_context():
+    with db_lock:
+        top = [dict(r) for r in conn.execute("SELECT video_id, title, artist FROM tracks_cache WHERE skip_early_count = 0 ORDER BY taste_score DESC, play_count DESC LIMIT 12").fetchall()]
+        banned = {r[0].lower() for r in conn.execute("SELECT DISTINCT artist FROM tracks_cache WHERE (skip_early_count >= 4 AND taste_score < -2.0) OR cooldown_until > ?", (int(time.time()) + 30 * 86400,)).fetchall() if r[0]}
+        searches = []
+        for r in conn.execute("SELECT meta FROM events WHERE event_type = 'search' ORDER BY id DESC LIMIT 6").fetchall():
+            try:
+                q = json.loads(r[0] or "{}").get("query", "")
+                if q: searches.append(q)
+            except Exception:
+                pass
+    return {"top_tracks": top, "banned_artists": banned, "searches": searches}
+
+
+from local_worker import LocalIndexerWorker
+worker = LocalIndexerWorker(
+    BASE_DIR,
+    engine,
+    engine_lock,
+    taste_context_fn=get_taste_context,
+    log_fn=add_log if "add_log" in globals() else None,
+    artist_db_fn=artist_db_handler if "artist_db_handler" in globals() else None,
+    queue_db_fn=worker_queue_db,
+)
+if "add_log" in globals():
+    add_log("SYS", f"Start serwera (indeks={'PRO ' + str(len(engine.meta)) + ' utw.' if engine.ready else 'brak music_index.npz'})")
+
+if __name__ == "__main__":
+    os.chdir(BASE_DIR)
+    init_db()
+    ThreadingHTTPServer.allow_reuse_address = True
+    ThreadingHTTPServer(("127.0.0.1", PORT), PulseHandler).serve_forever()

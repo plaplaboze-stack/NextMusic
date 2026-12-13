@@ -1,0 +1,11 @@
+{
+  "name": "pulsemusic-liquid-glass",
+  "private": true,
+  "dependencies": {
+    "react": "^19.2.8",
+    "react-dom": "^19.2.8",
+    "@ui-sdk/core": "0.1.0-beta.13",
+    "@ui-sdk/react": "0.1.0-beta.13",
+    "lucide-react": "latest"
+  }
+}

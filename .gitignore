@@ -1,0 +1,32 @@
+# Build & Android artifacts
+build/
+*.apk
+*.aab
+*.dex
+*.class
+*.flat
+*.keystore
+*.jks
+
+# Prywatne dane użytkownika, sesje i SQLite
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+yt_session_cache.json
+initial_db.json
+my_seeds.json
+worker_config.json
+pulsemusic.log
+
+# Duże indeksy wektorowe / modele (wrzucaj przez GitHub Releases lub Git LFS)
+*.bin
+*.npz
+*.onnx
+music_meta.json
+
+# Zależności i cache
+node_modules/
+__pycache__/
+*.pyc
+.DS_Store
