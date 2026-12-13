@@ -1902,7 +1902,7 @@
 
   const st = document.createElement('style');
   st.textContent = `
-    .an-sheet{position:fixed;inset:0;z-index:96;background:#08080c;display:none;flex-direction:column;overflow:hidden}
+    .an-sheet{position:fixed;inset:0;z-index:140;padding-top:env(safe-area-inset-top);background:#08080c;display:none;flex-direction:column;overflow:hidden}
     .an-sheet.open{display:flex}
     .an-scroll{flex:1;overflow-y:auto;padding:14px 16px 46px;-webkit-overflow-scrolling:touch;display:flex;flex-direction:column;gap:14px}
     .an-card{border-radius:20px;padding:15px}
