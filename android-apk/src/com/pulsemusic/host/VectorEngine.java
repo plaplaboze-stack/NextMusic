@@ -90,9 +90,16 @@ public class VectorEngine {
             tim = dTim > 0 ? new float[n][] : null; mulan = dMulan > 0 ? new float[n][] : null;
             bpm = new float[n]; energy = new float[n]; loudness = new float[n]; popularity = new float[n];
             camelot = new String[n]; genres = new String[n]; lang = new String[n]; brightness = new float[n]; vocalness = new float[n]; percussive = new float[n]; dynVar = new float[n]; dspVec = new float[n][]; isSeed = new boolean[n];
+            long loadNowTs = System.currentTimeMillis() / 1000L;
+            boolean needStampPersist = false;
             byte[] camBuf = new byte[4];
             for (int i = 0; i < n; i++) {
-                JSONObject mo = mArr.getJSONObject(i); metaList.add(mo); idToIdx.put(mo.optString("id"), i);
+                JSONObject mo = mArr.getJSONObject(i);
+                if (mo.optLong("added_ts", 0L) <= 0L) {
+                    mo.put("added_ts", loadNowTs);
+                    needStampPersist = true;
+                }
+                metaList.add(mo); idToIdx.put(mo.optString("id"), i);
                 genres[i] = mo.optString("genre", "");
                 brightness[i] = (float) mo.optDouble("brightness", -1.0);
                 vocalness[i] = (float) mo.optDouble("vocalness", -1.0);
@@ -109,7 +116,9 @@ public class VectorEngine {
                 dis.readFully(camBuf); camelot[i] = new String(camBuf, "US-ASCII").trim(); isSeed[i] = dis.readByte() != 0;
             }
             dis.close();
+            ready = n > 0;
             removeSfxEntries();
+            if (needStampPersist && ready) persist();
             buildTasteClusters();
             ready = n > 0;
             LogBus.add("SYS", "Zaladowano indeks w APK: " + n + " utw., " + clusters.size() + " klastrow");
@@ -119,15 +128,9 @@ public class VectorEngine {
         }
     }
 
-    private synchronized void removeSfxEntries() {
-        if (n <= 0 || metaList == null) return;
-        List<Integer> keep = new ArrayList<>(n);
-        for (int i = 0; i < n; i++) {
-            JSONObject m = metaList.get(i);
-            if (!AudioAnalyzer.isBadSfx(m.optString("artist"), m.optString("title"))) keep.add(i);
-        }
+    private synchronized int compactByKeepIndices(List<Integer> keep) {
         int removed = n - keep.size();
-        if (removed <= 0) return;
+        if (removed <= 0) return 0;
         int k = keep.size();
         List<JSONObject> nm = new ArrayList<>(k);
         Map<String, Integer> nid = new HashMap<>(k);
@@ -161,8 +164,62 @@ public class VectorEngine {
         bpm = nBpm; energy = nEng; loudness = nLoud; popularity = nPop; camelot = nCam; genres = nGen; lang = nLng;
         brightness = nBr; vocalness = nVo; percussive = nPe; dynVar = nDy; dspVec = nDsp; isSeed = nSeed;
         n = k; ready = n > 0;
-        persist();
-        LogBus.add("SYS", "Usunieto " + removed + " efektow SFX z indeksu");
+        return removed;
+    }
+
+    private synchronized void removeSfxEntries() {
+        if (n <= 0 || metaList == null) return;
+        List<Integer> keep = new ArrayList<>(n);
+        for (int i = 0; i < n; i++) {
+            JSONObject m = metaList.get(i);
+            if (!AudioAnalyzer.isBadSfx(m.optString("artist"), m.optString("title"))) keep.add(i);
+        }
+        int removed = compactByKeepIndices(keep);
+        if (removed > 0) {
+            persist();
+            LogBus.add("SYS", "Usunieto " + removed + " efektow SFX z indeksu");
+        }
+    }
+
+    public synchronized int pruneUnplayedOlderThan(AppDatabase db, long maxAgeSeconds) {
+        if (db == null) return 0;
+        Set<String> dbStale = db.findAndDeleteStaleUnplayed(maxAgeSeconds);
+        if (!ready || n <= 0 || metaList == null) return dbStale.size();
+
+        long now = System.currentTimeMillis() / 1000L;
+        long cutoff = now - maxAgeSeconds;
+        Map<String, long[]> cacheMap = db.getTracksCacheMap();
+        List<Integer> keep = new ArrayList<>(n);
+        List<String> removedIds = new ArrayList<>();
+
+        for (int i = 0; i < n; i++) {
+            JSONObject m = metaList.get(i);
+            String vid = m.optString("id");
+            long addedTs = m.optLong("added_ts", now);
+            long[] cr = cacheMap.get(vid);
+            long pCnt = cr != null ? cr[0] : 0;
+            long lastTs = cr != null ? cr[2] : 0;
+            long tasteX100 = cr != null ? cr[4] : 0;
+
+            boolean staleInVec = !isSeed[i] && pCnt == 0 && lastTs == 0 && tasteX100 <= 0 && addedTs > 0 && addedTs <= cutoff;
+            if (dbStale.contains(vid) || staleInVec) {
+                removedIds.add(vid);
+            } else {
+                keep.add(i);
+            }
+        }
+
+        int removedVec = compactByKeepIndices(keep);
+        if (removedVec > 0) {
+            db.deleteTracksByIds(removedIds);
+            buildTasteClusters();
+            persist();
+        }
+        int totalRemoved = Math.max(removedVec, dbStale.size());
+        if (totalRemoved > 0) {
+            LogBus.add("SYS", "Auto-czyszczenie (90 dni bez odtworzen): usunieto " + totalRemoved + " utw.");
+        }
+        return totalRemoved;
     }
 
     public synchronized void buildTasteClusters() {
@@ -284,6 +341,7 @@ public class VectorEngine {
             for (int j = 0; j < clusters.size(); j++) { float s = dot(vMert, clusters.get(j)); if (s > bs) { bs = s; cNum = j + 1; } }
             cPct = Math.round(Math.max(0f, Math.min(1f, bs)) * 100f);
         }
+        if (tr.optLong("added_ts", 0L) <= 0L) { try { tr.put("added_ts", System.currentTimeMillis() / 1000L); } catch (Throwable ignored) {} }
         int newN = n + 1; idToIdx.put(vid, n); metaList.add(tr);
         mert = mert == null ? new float[newN][] : Arrays.copyOf(mert, newN); mert[n] = vMert;
         mel = mel == null ? new float[newN][] : Arrays.copyOf(mel, newN); mel[n] = vMel != null ? normRet(vMel) : new float[dMel];
