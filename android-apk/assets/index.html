@@ -1710,45 +1710,46 @@ body { background-image: none !important; background-color: #07070a !important; 
         onStateChange: (e) => {
           if (e.data === YT.PlayerState.PLAYING) { state.isPlaying = true; updatePlayIcons(); startProgressLoop(); }
           else if (e.data === YT.PlayerState.PAUSED) { state.isPlaying = false; updatePlayIcons(); stopProgressLoop(); }
-          else if (e.data === YT.PlayerState.ENDED) { nextTrack(); }
+          else if (e.data === YT.PlayerState.ENDED) { (window.nextTrack || nextTrack)(); }
         }
       }
     });
   };
 
-  function playTrackList(tracks, index) { if (!tracks?.length) return; state.queue = [...tracks]; playQueueIndex(index); }
+  function playTrackList(tracks, index) { if (!tracks?.length) return; state.queue = [...tracks]; (window.playQueueIndex || playQueueIndex)(index); }
   function playQueueIndex(idx) {
     if (idx < 0 || idx >= state.queue.length) return;
     state.currentIndex = idx;
     const tr = state.queue[idx];
     ['p-cover','m-cover','np-cover'].forEach(id => {
       const el = document.getElementById(id);
+      if (!el) return;
       el.dataset.step = '';
       el.onerror = () => handleImgFallback(el, tr.id, tr.fallbackThumb || '');
       el.src = tr.thumb || tr.fallbackThumb || '';
     });
-    ['p-title','m-title','np-title'].forEach(id => document.getElementById(id).textContent = tr.title);
-    ['p-artist','m-artist','np-artist'].forEach(id => document.getElementById(id).textContent = tr.artist);
+    ['p-title','m-title','np-title'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = tr.title; });
+    ['p-artist','m-artist','np-artist'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = tr.artist; });
     if (ytReady && ytPlayer) ytPlayer.loadVideoById(tr.id);
     render();
   }
   function addToQueue(track) { state.queue.push(track); showToast(`Dodano do kolejki: ${track.title}`); if (state.view === 'ai-queue') render(); }
   function togglePlay() {
     if (!ytReady || state.currentIndex === -1) {
-      if (state.queue.length) playQueueIndex(0); else if (state.likedTracks.length) playTrackList(state.likedTracks, 0);
+      if (state.queue.length) (window.playQueueIndex || playQueueIndex)(0); else if (state.likedTracks.length) (window.playTrackList || playTrackList)(state.likedTracks, 0);
       return;
     }
     state.isPlaying ? ytPlayer.pauseVideo() : ytPlayer.playVideo();
   }
   function nextTrack() {
     if (!state.queue.length) return;
-    if (state.repeat) { playQueueIndex(state.currentIndex); return; }
-    if (state.shuffle) { playQueueIndex(Math.floor(Math.random() * state.queue.length)); return; }
-    playQueueIndex((state.currentIndex + 1) % state.queue.length);
+    if (state.repeat) { (window.playQueueIndex || playQueueIndex)(state.currentIndex); return; }
+    if (state.shuffle) { (window.playQueueIndex || playQueueIndex)(Math.floor(Math.random() * state.queue.length)); return; }
+    (window.playQueueIndex || playQueueIndex)((state.currentIndex + 1) % state.queue.length);
   }
-  function prevTrack() { if (!state.queue.length) return; playQueueIndex(state.currentIndex > 0 ? state.currentIndex - 1 : state.queue.length - 1); }
-  function toggleShuffle() { state.shuffle = !state.shuffle; ['btn-shuffle','np-shuffle'].forEach(id => document.getElementById(id).classList.toggle('active', state.shuffle)); }
-  function toggleRepeat() { state.repeat = !state.repeat; ['btn-repeat','np-repeat'].forEach(id => document.getElementById(id).classList.toggle('active', state.repeat)); }
+  function prevTrack() { if (!state.queue.length) return; (window.playQueueIndex || playQueueIndex)(state.currentIndex > 0 ? state.currentIndex - 1 : state.queue.length - 1); }
+  function toggleShuffle() { state.shuffle = !state.shuffle; ['btn-shuffle','np-shuffle'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.toggle('active', state.shuffle); }); }
+  function toggleRepeat() { state.repeat = !state.repeat; ['btn-repeat','np-repeat'].forEach(id => { const el = document.getElementById(id); if (el) el.classList.toggle('active', state.repeat); }); }
   function seekToPct(pct) { if (ytReady && ytPlayer) { const d = ytPlayer.getDuration(); if (d) ytPlayer.seekTo((pct / 100) * d, true); } }
 
   function startProgressLoop() {
@@ -1757,11 +1758,9 @@ body { background-image: none !important; background-color: #07070a !important; 
       if (!ytReady || !ytPlayer?.getCurrentTime || state.isSeeking) return;
       const curr = ytPlayer.getCurrentTime(), dur = ytPlayer.getDuration();
       const pct = dur > 0 ? (curr / dur) * 100 : 0;
-      document.getElementById('time-curr').textContent = formatTime(curr);
-      document.getElementById('np-curr').textContent = formatTime(curr);
-      document.getElementById('time-total').textContent = formatTime(dur);
-      document.getElementById('np-total').textContent = formatTime(dur);
-      document.getElementById('m-progress-fill').style.width = pct + '%';
+      ['time-curr', 'np-curr'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = formatTime(curr); });
+      ['time-total', 'np-total'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = formatTime(dur); });
+      const mf0 = document.getElementById('m-progress-fill'); if (mf0) mf0.style.width = pct + '%';
       seekDesktopCtrl?.setValue(pct);
       seekMobileCtrl?.setValue(pct);
     }, 450);
@@ -1769,6 +1768,7 @@ body { background-image: none !important; background-color: #07070a !important; 
   function stopProgressLoop() { clearInterval(progressTimer); }
   // __pmClockSync: bezpieczna synchronizacja sekund, suwaka i ikony || / ▶ na mini-playerze
   setInterval(() => {
+    if (window.__pmUsingNativePlayer) return;
     const tr = state.queue?.[state.currentIndex];
     if (!tr) return;
     try {
@@ -1829,7 +1829,7 @@ body { background-image: none !important; background-color: #07070a !important; 
   
   function updatePlayIcons() {
     const svg = state.isPlaying ? '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>' : '<path d="M8 5v14l11-7z"/>';
-    ['play-icon','m-play-icon','np-play-icon'].forEach(id => document.getElementById(id).innerHTML = svg);
+    ['play-icon','m-play-icon','np-play-icon'].forEach(id => { const el = document.getElementById(id); if (el) el.innerHTML = svg; });
   }
 
   function toggleVideoBox() {
@@ -1875,11 +1875,11 @@ body { background-image: none !important; background-color: #07070a !important; 
   window.searchSubByIndex = (i) => state.subscriptions[i] && handleSearch(state.subscriptions[i].title);
   window._playQuickPick = (i) => {
     const src = state.quickPicks.length ? state.quickPicks : DEMO_TRACKS;
-    if (src[i]) playTrackList([{ ...src[i], _singlePick: true }], 0);
+    if (src[i]) (window.playTrackList || playTrackList)([{ ...src[i], _singlePick: true }], 0);
   };
-  window._playActivePlaylist = (i) => { const list = [...(state.activePlaylist?.tracks || [])]; list._isPlaylist = true; playTrackList(list, i); };
-  window._playSearch = (i) => { if (state.searchResults[i]) playTrackList([{ ...state.searchResults[i], _singlePick: true }], 0); };
-  window._playQueue = (i) => playQueueIndex(i);
+  window._playActivePlaylist = (i) => { const list = [...(state.activePlaylist?.tracks || [])]; list._isPlaylist = true; (window.playTrackList || playTrackList)(list, i); };
+  window._playSearch = (i) => { if (state.searchResults[i]) (window.playTrackList || playTrackList)([{ ...state.searchResults[i], _singlePick: true }], 0); };
+  window._playQueue = (i) => (window.playQueueIndex || playQueueIndex)(i);
   window.addToQueueByRef = (ref, i) => {
     const map = { _playActivePlaylist: state.activePlaylist?.tracks || [], _playSearch: state.searchResults };
     if (map[ref]?.[i]) addToQueue(map[ref][i]);
@@ -1994,7 +1994,7 @@ body { background-image: none !important; background-color: #07070a !important; 
         <div class="hero-banner"><img class="hero-cover" src="${escapeHtml(pl.thumb || pl.tracks?.[0]?.thumb || DEMO_TRACKS[0].thumb)}" alt="" />
         <div><h1 class="hero-title">${escapeHtml(pl.title)}</h1><div class="hero-meta">${pl.tracks.length} ${__t('utworów', 'tracks')}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-accent" onclick="(() => { const l = [...(state.activePlaylist?.tracks || [])]; l._isPlaylist = true; playTrackList(l, 0); })()">
+          <button class="btn btn-accent" onclick="(() => { const l = [...(state.activePlaylist?.tracks || [])]; l._isPlaylist = true; (window.playTrackList || playTrackList)(l, 0); })()">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M8 5v14l11-7z"/></svg> ${__t('Odtwórz', 'Play')}
           </button>
         </div></div></div>
@@ -2054,7 +2054,7 @@ body { background-image: none !important; background-color: #07070a !important; 
     window.render();
   });
 </script>
-<script src="/lg-real.js?v=49"></script>
-<script src="/telemetry.js?v=49"></script>
+<script src="/lg-real.js?v=50"></script>
+<script src="/telemetry.js?v=50"></script>
 </body>
 </html>

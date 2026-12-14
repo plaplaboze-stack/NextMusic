@@ -435,7 +435,7 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
 
         {prev1 && prevCome > 0.01 && (
           <div
-            className="absolute w-[224px] h-[224px] rounded-[22px] overflow-hidden border border-white/30 shadow-[0_22px_50px_rgba(0,0,0,0.72)] bg-zinc-900 pointer-events-none"
+            className="absolute w-[204px] h-[204px] rounded-[22px] overflow-hidden border border-white/30 shadow-[0_22px_50px_rgba(0,0,0,0.72)] bg-zinc-900 pointer-events-none"
             style={{ zIndex: 35, transform: `translate3d(${-270 + dragX + 12}px, 0, 0) rotate(${(1 - prevCome) * -6}deg) scale(${0.92 + 0.08 * prevCome})`, opacity: Math.min(1, 0.35 + prevCome * 0.65), transition: transitionCss }}
           >
             <img src={thumbOf(prev1)} alt="" className="w-full h-full object-cover" />

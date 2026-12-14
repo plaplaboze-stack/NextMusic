@@ -47,7 +47,7 @@ public class YtmClient {
         return bos.toString("UTF-8");
     }
 
-    public static synchronized Object[] fetchThumb(Context ctx, String vid, String u) {
+    public static Object[] fetchThumb(Context ctx, String vid, String u) {
         String key = vid + "::" + u;
         if (THUMB_CACHE.containsKey(key)) return THUMB_CACHE.get(key);
         List<String> cands = new ArrayList<>();

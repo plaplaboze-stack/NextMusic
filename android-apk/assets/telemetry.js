@@ -899,9 +899,9 @@
       if (ytReady && ytPlayer?.pauseVideo) try { ytPlayer.pauseVideo(); } catch {}
       keepAliveAudio.pause();
       state.currentIndex = idx;
-      ['p-cover','m-cover','np-cover'].forEach(id => document.getElementById(id).src = tr.thumb || '/icon-192.png');
-      ['p-title','m-title','np-title'].forEach(id => document.getElementById(id).textContent = tr.title);
-      ['p-artist','m-artist','np-artist'].forEach(id => document.getElementById(id).textContent = tr.artist);
+      ['p-cover','m-cover','np-cover'].forEach(id => { const el = document.getElementById(id); if (el) el.src = tr.thumb || '/icon-192.png'; });
+      ['p-title','m-title','np-title'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = tr.title; });
+      ['p-artist','m-artist','np-artist'].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = tr.artist; });
       nativeAudio.src = tr.audioUrl;
       nativeAudio.play().catch(() => {});
       updateMediaSession(tr);
@@ -2180,7 +2180,7 @@
   function yieldSession() {
     if (window.__pulseSessionYielded) return;
     window.__pulseSessionYielded = true;
-    try { if (typeof ytReady !== 'undefined' && ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo(); } catch {}
+    try { if (window.ytPlayer?.pauseVideo) window.ytPlayer.pauseVideo(); } catch {}
     document.querySelectorAll('audio').forEach(a => { try { a.pause(); } catch {} });
     state.isPlaying = false;
     if (typeof updatePlayIcons === 'function') try { updatePlayIcons(); } catch {}
@@ -2696,7 +2696,7 @@
       pill.className = 'np-drag-pill';
       npModal.insertBefore(pill, npModal.firstChild);
     }
-    attachSwipeDown(npModal, () => openNowPlaying(false), null);
+    // swipe #np-modal obsluguje React NowPlayingHost (nie blokuje karuzeli 3D)
   }
 
   const qlSheetEl = document.getElementById('ql-sheet');
@@ -5220,7 +5220,7 @@ window.addEventListener('pm-lang-changed', () => {
     if (window.__pmUsingNativePlayer && window.__pmNativeState.active) {
       const ns = window.__pmNativeState;
       const base = Number(ns.posSec || 0);
-      if (ns.playing && ns.syncedAtMs > 0) {
+      if (ns.playing && ns.prepared && ns.syncedAtMs > 0) {
         return base + Math.min(0.65, Math.max(0, (performance.now() - ns.syncedAtMs) / 1000));
       }
       return base;
@@ -5301,15 +5301,15 @@ window.addEventListener('pm-lang-changed', () => {
 
       window.__pmUsingNativePlayer = true;
       window.__pmNativeState.active = true;
+      window.__pmNativeState.prepared = false;
       window.__pmNativeState.playing = true;
       window.__pmNativeState.posSec = 0;
-      window.__pmNativeState.syncedAtMs = performance.now();
       window.__pmNativeState.syncedAtMs = performance.now();
       window.__pmNativeState.durSec = 0;
       window.__pmNativeState.vid = tr.id;
 
       // Zatrzymaj WebView IFrame/HTML5 audio, ale zamelduj analize/telemetrie
-      try { if (typeof ytReady !== 'undefined' && ytReady && ytPlayer?.pauseVideo) ytPlayer.pauseVideo(); } catch {}
+      try { if (window.ytPlayer?.pauseVideo) window.ytPlayer.pauseVideo(); } catch {}
       document.querySelectorAll('audio').forEach(a => { try { a.pause(); } catch {} });
 
       window.state.currentIndex = idx;
@@ -5418,9 +5418,9 @@ window.addEventListener('pm-lang-changed', () => {
       const d = await r.json();
       if (!d.native_active) return;
       const ns = window.__pmNativeState;
+      ns.prepared = Boolean(d.prepared);
       ns.playing = Boolean(d.playing);
       ns.posSec = (d.pos_ms || 0) / 1000.0;
-      ns.syncedAtMs = performance.now();
       ns.syncedAtMs = performance.now();
       ns.durSec = (d.dur_ms || 0) / 1000.0;
       ns.hasVis = Boolean(d.has_vis);
