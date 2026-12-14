@@ -314,11 +314,13 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
 
 const QueueCoverCarousel = memo(function QueueCoverCarousel({
   queue,
+  queueSig,
   curIdx,
   onNext,
   onPrev,
 }: {
   queue: any[];
+  queueSig: string;
   curIdx: number;
   onNext: () => void;
   onPrev: () => void;
@@ -393,7 +395,7 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
   const p = Math.max(-1, Math.min(1, dragX / w));
   const nextLift = p < 0 ? Math.abs(p) : 0;
   const prevCome = p > 0 ? p : 0;
-  const transitionCss = animMode === 'none' ? 'none' : 'transform 0.25s cubic-bezier(0.22, 1.15, 0.36, 1), opacity 0.22s ease, filter 0.22s ease';
+  const transitionCss = animMode === 'none' ? 'none' : 'transform 0.26s cubic-bezier(0.22, 1.15, 0.36, 1), opacity 0.22s ease, filter 0.22s ease';
 
   const stackCards: Array<{ track: any; depth: number; key: string }> = [];
   if (next3) stackCards.push({ track: next3, depth: 3, key: `n3_${next3.id}_${curIdx}` });
@@ -414,18 +416,19 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
         onTouchCancel={onTouchEnd}
       >
         {stackCards.map(({ track, depth, key }) => {
-          const effDepth = Math.max(0, depth - nextLift + prevCome * 0.5);
-          const tx = -effDepth * 22 + 12;
-          const sc = Math.max(0.72, 1 - effDepth * 0.085);
-          const op = Math.max(0.25, 1 - effDepth * 0.22);
-          const br = Math.max(0.45, 1 - effDepth * 0.18);
+          const effDepth = Math.max(0, depth - nextLift + prevCome * 0.45);
+          const baseShift = stackCards.length > 0 ? 26 : 0;
+          const tx = baseShift - effDepth * 32;
+          const sc = Math.max(0.70, 1 - effDepth * 0.095);
+          const op = Math.max(0.32, 1 - effDepth * 0.20);
+          const br = Math.max(0.50, 1 - effDepth * 0.16);
           return (
             <div
               key={key}
-              className="absolute w-[224px] h-[224px] rounded-[22px] overflow-hidden border border-white/20 shadow-[0_18px_40px_rgba(0,0,0,0.65)] bg-zinc-900 pointer-events-none"
+              className="absolute w-[212px] h-[212px] rounded-[22px] overflow-hidden border border-white/25 shadow-[0_18px_40px_rgba(0,0,0,0.68)] bg-zinc-900 pointer-events-none"
               style={{ zIndex: 10 - depth, transform: `translate3d(${tx}px, 0, 0) scale(${sc})`, opacity: op, filter: `brightness(${br})`, transition: transitionCss }}
             >
-              <img src={thumbOf(track)} alt="" className="w-full h-full object-cover" />
+              <img src={thumbOf(track)} alt="" onError={(e) => { (e.currentTarget as HTMLImageElement).src = '/icon-192.png'; }} className="w-full h-full object-cover" />
             </div>
           );
         })}
@@ -440,15 +443,15 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
         )}
 
         <div
-          className="relative w-[224px] h-[224px] rounded-[22px] overflow-hidden border border-white/28 shadow-[0_24px_54px_rgba(0,0,0,0.72)] bg-zinc-900"
+          className="relative w-[212px] h-[212px] rounded-[22px] overflow-hidden border border-white/30 shadow-[0_24px_54px_rgba(0,0,0,0.75)] bg-zinc-900"
           style={{
             zIndex: 25,
-            transform: `translate3d(${dragX < 0 ? dragX + 12 : 12 - prevCome * 22}px, 0, 0) rotate(${dragX < 0 ? p * 7 : 0}deg) scale(${dragX < 0 ? 1 - nextLift * 0.08 : 1 - prevCome * 0.09})`,
+            transform: `translate3d(${(stackCards.length > 0 ? 26 : 0) + (dragX < 0 ? dragX : -prevCome * 32)}px, 0, 0) rotate(${dragX < 0 ? p * 7 : 0}deg) scale(${dragX < 0 ? 1 - nextLift * 0.08 : 1 - prevCome * 0.10})`,
             opacity: dragX < 0 ? Math.max(0.15, 1 - nextLift * 0.85) : Math.max(0.55, 1 - prevCome * 0.35),
             transition: transitionCss,
           }}
         >
-          <img id="np-cover" src={thumbOf(cur)} alt={cur.title || ''} className="w-full h-full object-cover pointer-events-none" />
+          <img id="np-cover" src={thumbOf(cur)} alt={cur.title || ''} onError={(e) => { (e.currentTarget as HTMLImageElement).src = '/icon-192.png'; }} className="w-full h-full object-cover pointer-events-none" />
           <div className="absolute inset-0 rounded-[22px] ring-1 ring-inset ring-white/25 pointer-events-none" />
         </div>
       </div>
@@ -496,7 +499,7 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
     const t = setInterval(() => {
       if (!document.getElementById('np-modal')?.classList.contains('open')) return;
       setSnap(prev => ({
-        queue: window.state?.queue || prev.queue,
+        queue: [...(window.state?.queue || prev.queue || [])],
         idx: window.state?.currentIndex ?? prev.idx,
         playing: Boolean(window.state?.isPlaying),
         shuffle: Boolean(window.state?.shuffle),
@@ -637,7 +640,7 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         <div className="w-9 h-9" />
       </div>
 
-      <QueueCoverCarousel queue={snap.queue} curIdx={Math.max(0, snap.idx)} onNext={() => window.nextTrack?.()} onPrev={() => window.prevTrack?.()} />
+      <QueueCoverCarousel queue={[...(snap.queue || [])]} queueSig={(snap.queue || []).map((t: any) => t?.id || "").join("|")} curIdx={Math.max(0, snap.idx)} onNext={() => window.nextTrack?.()} onPrev={() => window.prevTrack?.()} />
 
       <div className="px-1">
         <div id="np-title" className="text-[20px] font-extrabold text-white truncate">{curr?.title || (isEn ? 'Choose a track' : 'Wybierz utwór')}</div>
@@ -673,9 +676,6 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
       </div>
 
       <div className="flex flex-col items-center gap-1 mt-1.5" data-np-rate="1">
-        <span className="text-[10px] font-semibold text-white/45 tracking-wide">
-          {isEn ? 'Optional rating (1–10)' : 'Ocena dla AI (opcjonalnie 1–10)'}
-        </span>
         <div className="grid grid-cols-10 gap-1 w-full max-w-[340px]" onTouchStart={(e) => e.stopPropagation()}>
           {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => {
             const active = curRating === n;

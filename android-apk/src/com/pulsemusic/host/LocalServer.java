@@ -178,7 +178,8 @@ public class LocalServer {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
                 c.setConnectTimeout(8000); c.setReadTimeout(20000);
-                c.setRequestProperty("User-Agent", si.userAgent);
+                c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("User-Agent", si.userAgent);
                 if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
                     InputStream is = c.getInputStream();
                     FileOutputStream fos = new FileOutputStream(tmp);
@@ -218,6 +219,7 @@ public class LocalServer {
         for (int attempt = 0; attempt < 2; attempt++) {
             HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
             c.setConnectTimeout(8000); c.setReadTimeout(25000);
+            c.setInstanceFollowRedirects(true);
             c.setRequestProperty("User-Agent", si.userAgent);
             if (rangeHdr != null && !rangeHdr.isEmpty()) c.setRequestProperty("Range", rangeHdr);
             int code = c.getResponseCode();
@@ -269,11 +271,18 @@ public class LocalServer {
                     srcFile = cf;
                 } else {
                     YtmClient.StreamInfo si = YtmClient.resolveAudioStream(vid);
-                    if (si != null && si.url != null) {
+                    String dlUrl = (si != null && si.url != null) ? si.url : null;
+                    String dlUa = (si != null && si.userAgent != null) ? si.userAgent : "Mozilla/5.0";
+                    if (dlUrl == null) {
+                        String[] pv = AudioAnalyzer.findPreview(artist, title);
+                        if (pv != null) dlUrl = pv[0];
+                    }
+                    if (dlUrl != null) {
                         tempFile = new File(ctx.getCacheDir(), "beats_tmp_" + System.nanoTime() + ".audio");
                         HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
                         c.setConnectTimeout(8000); c.setReadTimeout(20000);
-                        c.setRequestProperty("User-Agent", si.userAgent);
+                        c.setInstanceFollowRedirects(true);
+            c.setRequestProperty("User-Agent", si.userAgent);
                         if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
                             InputStream is = c.getInputStream(); FileOutputStream fos = new FileOutputStream(tempFile);
                             byte[] buf = new byte[16384]; int r; long tot = 0;
