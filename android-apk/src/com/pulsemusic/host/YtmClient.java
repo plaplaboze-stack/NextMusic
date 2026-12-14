@@ -66,7 +66,7 @@ public class YtmClient {
                     InputStream is = c.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream();
                     byte[] buf = new byte[8192]; int r; while ((r = is.read(buf)) != -1) bos.write(buf, 0, r); is.close();
                     byte[] data = bos.toByteArray();
-                    if (data.length > 1200) {
+                    if (data.length > 1600) {
                         String mime = c.getContentType(); if (mime == null) mime = "image/jpeg"; if (mime.contains(";")) mime = mime.split(";")[0];
                         Object[] val = new Object[]{mime, data}; THUMB_CACHE.put(key, val); return val;
                     }
@@ -687,9 +687,10 @@ public class YtmClient {
         if (cached != null && (System.currentTimeMillis() - cached.fetchedAt) < 5400_000L) return cached;
 
         String[][] clients = {
-            {"VISIONOS", "0.1", "Apple", "RealityDevice14,1", "visionOS", "26.0", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", "0"},
-            {"IOS", "19.45.4", "Apple", "iPhone16,2", "iOS", "18.1.0", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)", "0"},
-            {"ANDROID_VR", "1.65.10", "Oculus", "Quest 3", "Android", "12L", "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "32"}
+            {"IOS", "20.10.4", "Apple", "iPhone16,2", "iOS", "18.3.1", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)", "0", "5"},
+            {"ANDROID", "20.10.38", "Google", "Pixel 8", "Android", "14", "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip", "34", "3"},
+            {"VISIONOS", "1.02", "Apple", "RealityDevice14,1", "visionOS", "26.0", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", "0", "101"},
+            {"ANDROID_VR", "1.71.26", "Oculus", "Quest 3", "Android", "12L", "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "32", "28"}
         };
 
         for (String[] cl : clients) {
@@ -716,6 +717,9 @@ public class YtmClient {
                 c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(6500); c.setReadTimeout(8000);
                 c.setRequestProperty("Content-Type", "application/json");
                 c.setRequestProperty("User-Agent", cl[6]);
+                c.setRequestProperty("X-YouTube-Client-Name", cl[8]);
+                c.setRequestProperty("X-YouTube-Client-Version", cl[1]);
+                c.setRequestProperty("Origin", "https://www.youtube.com");
                 OutputStream os = c.getOutputStream(); os.write(body.toString().getBytes("UTF-8")); os.close();
                 if (c.getResponseCode() != 200) continue;
                 String raw = readAll(c.getInputStream());

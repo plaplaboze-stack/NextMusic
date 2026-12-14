@@ -5216,7 +5216,12 @@ window.addEventListener('pm-lang-changed', () => {
 
   window.__pmRealTimeSec = function () {
     if (window.__pmUsingNativePlayer && window.__pmNativeState.active) {
-      return Number(window.__pmNativeState.posSec || 0);
+      const ns = window.__pmNativeState;
+      const base = Number(ns.posSec || 0);
+      if (ns.playing && ns.syncedAtMs > 0) {
+        return base + Math.min(0.65, Math.max(0, (performance.now() - ns.syncedAtMs) / 1000));
+      }
+      return base;
     }
     try {
       if (window.ytPlayer && typeof window.ytPlayer.getCurrentTime === 'function') {
@@ -5289,13 +5294,14 @@ window.addEventListener('pm-lang-changed', () => {
     if (isAndroidApk) {
       const seq = ++lastNativeCmdSeq;
       const playUrl = tr.audioUrl
-        ? (location.origin + tr.audioUrl)
-        : (location.origin + '/api/yt-audio?id=' + encodeURIComponent(tr.id));
+        ? ('http://127.0.0.1:8000' + tr.audioUrl)
+        : ('http://127.0.0.1:8000/api/yt-audio?id=' + encodeURIComponent(tr.id));
 
       window.__pmUsingNativePlayer = true;
       window.__pmNativeState.active = true;
       window.__pmNativeState.playing = true;
       window.__pmNativeState.posSec = 0;
+      window.__pmNativeState.syncedAtMs = performance.now();
       window.__pmNativeState.durSec = 0;
       window.__pmNativeState.vid = tr.id;
 
@@ -5411,6 +5417,7 @@ window.addEventListener('pm-lang-changed', () => {
       const ns = window.__pmNativeState;
       ns.playing = Boolean(d.playing);
       ns.posSec = (d.pos_ms || 0) / 1000.0;
+      ns.syncedAtMs = performance.now();
       ns.durSec = (d.dur_ms || 0) / 1000.0;
       ns.hasVis = Boolean(d.has_vis);
       if (Array.isArray(d.fft16)) ns.fft16 = d.fft16;
