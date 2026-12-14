@@ -78,6 +78,7 @@ public class LocalServer {
             if ("GET".equals(method)) {
                 if ("/api/health".equals(path)) sendJson(os, new JSONObject().put("ok", true).put("pro_ready", engine.ready).put("index_tracks", engine.n).put("standalone_apk", true));
                 else if ("/api/stats".equals(path)) sendJson(os, db.getStats(engine, worker));
+                else if ("/api/ai-inspector".equals(path)) sendJson(os, db.getAiInspector(engine, worker));
                 else if ("/api/analysis-details".equals(path)) sendJson(os, worker.getAnalysisDetails());
                 else if ("/api/worker-status".equals(path)) sendJson(os, worker.getStatus());
                 else if ("/api/logs".equals(path)) sendJson(os, new JSONObject().put("lines", new JSONArray(LogBus.getAll())));
@@ -126,7 +127,7 @@ public class LocalServer {
                     if (!vid.isEmpty() && !prevPlayedCrowdVid.isEmpty() && ("complete".equals(finalEv) || "seek_back".equals(finalEv) || "skip_early".equals(finalEv) || "skip_dislike".equals(finalEv))) {
                         worker.pushOutcomeToCommunityAsync(prevPlayedCrowdVid, vid, finalEv);
                     }
-                    if (!vid.isEmpty() && ("manual_play".equals(finalEv) || "play_start".equals(finalEv) || "queue_add".equals(finalEv))) {
+                    if (!vid.isEmpty() && ("manual_play".equals(finalEv) || "play_start".equals(finalEv) || "queue_add".equals(finalEv) || "like".equals(finalEv) || "save".equals(finalEv))) {
                         JSONObject tr = new JSONObject().put("id", vid).put("title", payload.optString("title")).put("artist", payload.optString("artist")).put("thumb", payload.optString("thumb"));
                         worker.enqueue(tr); worker.checkFavoriteArtist(payload.optString("artist"));
                         if (worker.q.size() < 2) new Thread(() -> worker.smartDiscover(tr, null)).start();
@@ -433,6 +434,7 @@ public class LocalServer {
                 if (vid.isEmpty() || !excl.add(vid) || banned.contains(art)) continue;
                 c.put("fallbackThumb", "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg");
                 c.put("reason", "en".equalsIgnoreCase(payload.optString("lang", "pl")) ? "Online discovery (YTM Radio)" : "Odkrywanie online (YTM Radio)");
+                c.put("ai_why", new JSONObject().put("source", "ytm_radio_online").put("seed_id", seedVid).put("pool_size", poolSize));
                 if (trs.length() < limit) {
                     trs.put(c);
                 } else {

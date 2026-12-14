@@ -457,6 +457,9 @@ public class VectorEngine {
         return cnt > 0 ? (sum / cnt) : 0f;
     }
 
+    public volatile JSONObject lastRecSnapshot = new JSONObject();
+    private static double round3(float v) { return Math.round(v * 1000.0) / 1000.0; }
+
     public synchronized JSONObject recommendPro(JSONObject payload, AppDatabase db) {
         JSONObject res = new JSONObject(); JSONArray outTracks = new JSONArray();
         if (!ready || n == 0) { try { res.put("tracks", outTracks); res.put("engine", "empty"); res.put("pool_size", 0); res.put("max_fit", 0.0); } catch (Throwable ignored) {} return res; }
@@ -827,7 +830,7 @@ public class VectorEngine {
         baseEng = Math.max(0.05f, Math.min(0.98f, baseEng));
 
         float dNorm = discovery / 100f;
-        float[] audioSim = new float[n], sMertArr = new float[n], sTimArr = new float[n], sRhyArr = new float[n], sMelArr = new float[n], novArr = new float[n], fit = new float[n];
+        float[] audioSim = new float[n], sMertArr = new float[n], sTimArr = new float[n], sRhyArr = new float[n], sMelArr = new float[n], novArr = new float[n], fit = new float[n], rawAudioArr = new float[n], tasteArr = new float[n], discArr = new float[n], fatigueArr = new float[n], repArr = new float[n], sceneArr = new float[n];
         boolean[] allowed = new boolean[n], isNovelTrack = new boolean[n];
 
         for (int i = 0; i < n; i++) {
@@ -882,7 +885,8 @@ public class VectorEngine {
                 else if (!"en".equals(lang[i])) sceneBonus -= 0.12f;
             }
 
-            audioSim[i] = (as / uw) + dspBonus + metaBonus[i] + sceneBonus - repPenalty;
+            rawAudioArr[i] = (as / uw) + dspBonus; repArr[i] = repPenalty; sceneArr[i] = metaBonus[i] + sceneBonus;
+            audioSim[i] = rawAudioArr[i] + sceneArr[i] - repPenalty;
 
             float pop = popularity[i];
             long pCnt = cr != null ? cr[0] : 0;
@@ -916,7 +920,8 @@ public class VectorEngine {
                     ? (novWeight * kNiche * novRaw - 0.20f * kNiche * pop - (isSeed[i] ? 0.20f * kNiche : 0f))
                     : ((isSeed[i] ? 0.28f * kNiche : 0f) + 0.16f * kNiche * Math.max(0f, tasteSat));
 
-            fit[i] = audioSim[i] + 0.14f * tasteSat + ratingBias + rediscovery + discSc - fatigue;
+            tasteArr[i] = 0.14f * tasteSat + ratingBias + rediscovery; discArr[i] = discSc; fatigueArr[i] = fatigue;
+            fit[i] = audioSim[i] + tasteArr[i] + discSc - fatigue;
             allowed[i] = fit[i] > -500f;
         }
 
@@ -1074,18 +1079,99 @@ public class VectorEngine {
             else reason = bpmTxt + (isEn ? " · wave " : " · fala ") + Math.round(stepEng * 100f) + "% · " + simPct + "%";
 
             String vid = m.optString("id");
+            double transScWhy = 0.0, bpmPrevWhy = 0.5, markovWhy = 0.0;
+            if (prevForReason >= 0) {
+                float tb = moodBpmTarget > 0 ? moodBpmTarget : (bpm[prevForReason] * bpmMult * trajBpmMult);
+                float bsW = bpmScore(tb, bpm[bestI]);
+                bpmPrevWhy = bsW;
+                float djT = 0.55f * camPrev + 0.45f * bsW;
+                float tc = tim != null ? dot(tim[prevForReason], tim[bestI]) : dot(mert[prevForReason], mert[bestI]);
+                float rc = rhy != null ? dot(rhy[prevForReason], rhy[bestI]) : dot(mert[prevForReason], mert[bestI]);
+                float dc = (dynVar != null && dynVar[prevForReason] >= 0f && dynVar[bestI] >= 0f) ? (1f - Math.abs(dynVar[prevForReason] - dynVar[bestI])) * 0.05f : 0f;
+                float tsW = djWeight * djT + 0.14f * (0.60f * tc + 0.40f * rc) + dc;
+                String pvId = metaList.get(prevForReason).optString("id");
+                Map<String, Float> mrW = markov.get(pvId);
+                if (mrW != null && mrW.containsKey(vid)) { markovWhy = mrW.get(vid); tsW += markovWhy; }
+                transScWhy = tsW;
+            } else if (moodBpmTarget > 0) {
+                bpmPrevWhy = bpmScore(moodBpmTarget, bpm[bestI]);
+                transScWhy = djWeight * bpmPrevWhy;
+            }
+            float mmrPenWhy = 0f;
+            if (step > 0) {
+                float msW = -1f;
+                for (int psIdx = 0; psIdx < step; psIdx++) msW = Math.max(msW, dot(mert[bestI], mert[bestPath.get(psIdx)]));
+                mmrPenWhy = 0.18f * msW;
+            }
+            String candArtWhy = m.optString("artist", "").toLowerCase().trim();
+            float artPenWhy = 0f;
+            if (!candArtWhy.isEmpty()) {
+                int distW = 1;
+                for (int psIdx = step - 1; psIdx >= 0 && distW <= 8; psIdx--, distW++) {
+                    if (candArtWhy.equals(metaList.get(bestPath.get(psIdx)).optString("artist", "").toLowerCase().trim())) {
+                        artPenWhy = Math.max(artPenWhy, distW == 1 ? 0.85f : (0.65f / distW));
+                    }
+                }
+            }
+            double anchorWhy = isBridge ? (0.58 * fit[bestI] + 0.42 * dot(mert[bestI], altCluster)) : fit[bestI];
+            double stepTotalWhy = anchorWhy + transScWhy + (engWeight * engFit) - artPenWhy - mmrPenWhy;
+
             db.saveRecImpression(vid, currClusterIdx, sMertArr[bestI], sTimArr[bestI], sRhyArr[bestI], sMelArr[bestI], djPrev, engFit, novArr[bestI]);
             prevForReason = bestI;
             try {
+                JSONObject why = new JSONObject()
+                    .put("source", "pro_v5")
+                    .put("step", step + 1)
+                    .put("total_score", Math.round(stepTotalWhy * 1000.0) / 1000.0)
+                    .put("audio_sim_pct", Math.round(rawAudioArr[bestI] * 100f))
+                    .put("mert_pct", Math.round(sMertArr[bestI] * 100f))
+                    .put("timbre_pct", Math.round(sTimArr[bestI] * 100f))
+                    .put("rhythm_pct", Math.round(sRhyArr[bestI] * 100f))
+                    .put("melody_pct", Math.round(sMelArr[bestI] * 100f))
+                    .put("bpm", Math.round(bpm[bestI]))
+                    .put("camelot", camelot[bestI])
+                    .put("energy_pct", Math.round(energy[bestI] * 100f))
+                    .put("target_energy_pct", Math.round(stepEng * 100f))
+                    .put("dj_trans", Math.round(transScWhy * 1000.0) / 1000.0)
+                    .put("cam_match_pct", Math.round(camPrev * 100f))
+                    .put("bpm_match_pct", Math.round(bpmPrevWhy * 100.0))
+                    .put("markov_bonus", Math.round(markovWhy * 1000.0) / 1000.0)
+                    .put("energy_fit", round3(engWeight * engFit))
+                    .put("taste_bias", round3(tasteArr[bestI]))
+                    .put("niche_score", round3(discArr[bestI]))
+                    .put("scene_prompt_bonus", round3(sceneArr[bestI]))
+                    .put("fatigue_pen", round3(fatigueArr[bestI]))
+                    .put("rep_pen", round3(repArr[bestI]))
+                    .put("mmr_pen", round3(mmrPenWhy))
+                    .put("art_pen", round3(artPenWhy))
+                    .put("is_bridge", isBridge)
+                    .put("is_novel", isNovelTrack[bestI])
+                    .put("cluster_idx", currClusterIdx)
+                    .put("pool_size", candPool.size());
+
                 outTracks.put(new JSONObject().put("id", vid).put("title", m.optString("title")).put("artist", m.optString("artist"))
                     .put("thumb", getThumb(vid)).put("fallbackThumb", "https://i.ytimg.com/vi/" + vid + "/hqdefault.jpg")
-                    .put("reason", reason).put("target_volume", targetVolume(loudness[bestI])));
+                    .put("reason", reason).put("target_volume", targetVolume(loudness[bestI])).put("ai_why", why));
             } catch (Throwable ignored) {}
         }
 
         try {
             res.put("tracks", outTracks).put("engine", "pro-v5-apk-" + bName).put("time_bucket", bName)
                .put("pool_size", candPool.size()).put("max_fit", maxFit);
+            JSONObject snap = new JSONObject();
+            snap.put("ts", now).put("cluster_idx", currClusterIdx).put("clusters_count", clusters.size())
+                .put("time_bucket", bName).put("party_override", partyOverride).put("fatigue_pivot", fatiguePivot)
+                .put("trigger", skipTrigger).put("mood", mood).put("prompt", promptText)
+                .put("base_energy_pct", Math.round(baseEng * 100f))
+                .put("discovery_slider", discovery).put("energy_slider", energySlider).put("bpm_match_slider", bpmMatch)
+                .put("session_pos_count", sessionPosIdxs.size()).put("session_neg_count", negIdxs.size())
+                .put("session_anchors_count", sessionAnchors.size()).put("dominant_lang", dominantLang)
+                .put("pool_size", candPool.size()).put("max_fit", round3(maxFit))
+                .put("active_weights", new JSONObject()
+                    .put("w_mert", round3(wMert)).put("w_tim", round3(wTim)).put("w_rhy", round3(wRhy))
+                    .put("w_mel", round3(wMel)).put("w_dj", round3(djWeight)).put("w_eng", round3(engWeight)).put("w_nov", round3(novWeight)))
+                .put("tracks", outTracks);
+            lastRecSnapshot = snap;
         } catch (Throwable ignored) {}
         LogBus.add("AI", "PRO v5 (klaster#" + currClusterIdx + (partyOverride ? ", PARTY" : "") + (fatiguePivot ? ", PIVOT" : "") + "): " + outTracks.length() + " utw. (pula=" + candPool.size() + ")");
         return res;

@@ -843,6 +843,8 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
     window.showToast?.(isEn ? `Rated ${score}/10 — AI updated` : `Ocena ${score}/10 — AI zapamiętało`);
     if (score <= 2) {
       window.fetchAiRecommendations?.({ replaceAiTail: true, skipTrigger: 'skip_dislike', rejectedId: curr.id });
+    } else if (score >= 9) {
+      window.fetchAiRecommendations?.({ replaceAiTail: true, skipTrigger: 'high_rating' });
     }
   };
 
@@ -2470,6 +2472,315 @@ window.createGlassSwitch = function (container: HTMLElement, opts: any) {
 
 type PortalItem = { id: string; target: HTMLElement; node: React.ReactNode };
 
+
+const AiInspectorPanel = memo(function AiInspectorPanel({ lang }: { lang: string }) {
+  const isEn = lang === 'en';
+  const [tab, setTab] = useState<'next' | 'state' | 'logs' | 'rules'>('next');
+  const [data, setData] = useState<any>(null);
+  const [busy, setBusy] = useState<boolean>(false);
+  const [queueSnap, setQueueSnap] = useState<{ queue: any[]; idx: number }>(() => ({
+    queue: [...(window.state?.queue || [])],
+    idx: window.state?.currentIndex ?? -1,
+  }));
+
+  const loadData = useCallback(async () => {
+    setBusy(true);
+    try {
+      const r = await fetch('/api/ai-inspector');
+      if (r.ok) setData(await r.json());
+    } catch {}
+    setQueueSnap({
+      queue: [...(window.state?.queue || [])],
+      idx: window.state?.currentIndex ?? -1,
+    });
+    setBusy(false);
+  }, []);
+
+  useEffect(() => {
+    loadData();
+    const onSync = () => loadData();
+    window.addEventListener('pm-queue-updated', onSync);
+    window.addEventListener('pm-np-sync', onSync);
+    return () => {
+      window.removeEventListener('pm-queue-updated', onSync);
+      window.removeEventListener('pm-np-sync', onSync);
+    };
+  }, [loadData]);
+
+  const recalcTail = async () => {
+    setBusy(true);
+    await window.fetchAiRecommendations?.({ replaceAiTail: true, skipTrigger: 'inspector' });
+    await loadData();
+  };
+
+  const st = data?.stats || {};
+  const p5 = st.phase5 || {};
+  const lastDec = data?.last_decision || {};
+  const decTracks: any[] = Array.isArray(lastDec.tracks) ? lastDec.tracks : [];
+  const decMap: Record<string, any> = {};
+  for (const dt of decTracks) { if (dt?.id) decMap[dt.id] = dt; }
+
+  const curIdx = Math.max(-1, queueSnap.idx);
+  const curTrack = curIdx >= 0 ? queueSnap.queue[curIdx] : null;
+  const upcoming = curIdx >= 0 ? queueSnap.queue.slice(curIdx + 1, curIdx + 6) : queueSnap.queue.slice(0, 5);
+  const displayNextList = upcoming.length > 0 ? upcoming : decTracks.slice(0, 4);
+
+  const cwList: any[] = Array.isArray(data?.cluster_weights) ? data.cluster_weights : [];
+  const activeClIdx = Number(lastDec.cluster_idx ?? 0);
+  const activeCw = cwList.find((x: any) => Number(x.cluster_idx) === activeClIdx) || cwList[0] || null;
+  const ledger: any[] = Array.isArray(data?.recent_ledger) ? data.recent_ledger : [];
+  const rules: any[] = Array.isArray(data?.rules) ? data.rules : [];
+  const topLoved: any[] = Array.isArray(data?.top_loved) ? data.top_loved : [];
+  const cooldowns: any[] = Array.isArray(data?.cooldowns) ? data.cooldowns : [];
+  const bannedArts: string[] = Array.isArray(data?.banned_artists) ? data.banned_artists : [];
+
+  const fmtTimeAgo = (ts: number) => {
+    if (!ts) return '';
+    const d = Math.max(0, Math.round(Date.now() / 1000 - ts));
+    if (d < 60) return `${d}s`;
+    if (d < 3600) return `${Math.floor(d / 60)}m`;
+    if (d < 86400) return `${Math.floor(d / 3600)}h`;
+    return `${Math.floor(d / 86400)}d`;
+  };
+
+  return (
+    <div className="ios27-glass rounded-[22px] p-4 mb-6 flex flex-col gap-3.5 text-white">
+      <div className="flex items-center justify-between gap-2">
+        <div>
+          <div className="text-[16px] font-extrabold tracking-tight">{isEn ? 'AI Inspector' : 'Inspektor AI'}</div>
+          <div className="text-[11px] text-white/55">
+            {st.engine_mode || 'PRO v5'} · {st.index_tracks || 0} {isEn ? 'indexed' : 'w indeksie'} · {st.total_events || 0} {isEn ? 'events' : 'zdarzeń'}
+          </div>
+        </div>
+        <GlassButton size="sm" material="clear" className="!h-8 !px-3 !bg-white/10 !border-white/20 !text-white text-xs font-bold" onClick={loadData}>
+          <span className="inline-flex items-center gap-1.5"><RefreshCw size={12} className={busy ? 'animate-spin' : ''} /><span>{isEn ? 'Refresh' : 'Odśwież'}</span></span>
+        </GlassButton>
+      </div>
+
+      <GlassTabs
+        aria-label="AI Inspector"
+        size="sm"
+        value={tab}
+        onValueChange={(v: string) => setTab((v as any) || 'next')}
+        className="w-full bg-black/35 text-white border border-white/12 [&_button]:flex-1 [&_button]:justify-center [&_button]:text-[11.5px] [&_button]:text-white/70"
+        highlightClassName="!bg-white/20 !text-white"
+        options={[
+          { value: 'next', label: isEn ? 'Why next?' : 'Następna' },
+          { value: 'state', label: isEn ? 'AI State' : 'Stan AI' },
+          { value: 'logs', label: isEn ? 'Ledger' : 'Dziennik' },
+          { value: 'rules', label: isEn ? 'Rules' : 'Zasady' },
+        ]}
+      />
+
+      {tab === 'next' && (
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-white/6 border border-white/10">
+            <div className="min-w-0">
+              <div className="text-[10px] uppercase tracking-wider text-white/45">{isEn ? 'Current anchor' : 'Obecny punkt odniesienia'}</div>
+              <div className="text-[12.5px] font-bold truncate">{curTrack ? `${curTrack.title} — ${curTrack.artist}` : (isEn ? 'No active track' : 'Brak grającego utworu')}</div>
+            </div>
+            <GlassButton size="sm" material="tinted" className="!h-8 !px-3 !bg-rose-500/25 !border-rose-400/40 !text-white text-[11px] font-bold shrink-0" onClick={recalcTail}>
+              {isEn ? 'Recalc AI' : 'Przelicz AI'}
+            </GlassButton>
+          </div>
+
+          {lastDec.ts ? (
+            <div className="flex flex-wrap gap-1.5 text-[10.5px]">
+              <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">Klaster #{activeClIdx}</span>
+              <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{isEn ? 'Pool' : 'Pula'}: {lastDec.pool_size || 0}</span>
+              <span className="px-2 py-0.5 rounded-full bg-white/10 text-white/80">{isEn ? 'Energy target' : 'Cel energii'}: {lastDec.base_energy_pct ?? 65}%</span>
+              {lastDec.trigger ? <span className="px-2 py-0.5 rounded-full bg-sky-500/20 text-sky-200">Trigger: {lastDec.trigger}</span> : null}
+              {lastDec.party_override ? <span className="px-2 py-0.5 rounded-full bg-amber-500/25 text-amber-200">PARTY OVERRIDE</span> : null}
+              {lastDec.fatigue_pivot ? <span className="px-2 py-0.5 rounded-full bg-rose-500/25 text-rose-200">FATIGUE PIVOT</span> : null}
+            </div>
+          ) : null}
+
+          {displayNextList.length === 0 ? (
+            <div className="text-[12.5px] text-white/60 text-center py-4">
+              {isEn ? 'Play any song or click Recalc AI to inspect why each next song is chosen.' : 'Włącz utwór lub kliknij „Przelicz AI”, aby zobaczyć dokładne powody wyboru następnej piosenki.'}
+            </div>
+          ) : displayNextList.map((tr: any, i: number) => {
+            const why = tr.ai_why || decMap[tr.id]?.ai_why || null;
+            const isNext = i === 0 && upcoming.length > 0;
+            return (
+              <div key={(tr.id || '') + '_' + i} className={`rounded-2xl p-3 border flex flex-col gap-2 ${isNext ? 'bg-rose-500/12 border-rose-400/35' : 'bg-white/5 border-white/10'}`}>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-rose-300">
+                      {isNext ? (isEn ? 'NEXT IN QUEUE' : 'NASTĘPNA PIOSENKA') : `#${i + 1} ${tr.origin === 'manual' ? '· Manual' : (tr.origin === 'playlist' ? '· Playlista' : '· AI')}`}
+                    </div>
+                    <div className="text-[13.5px] font-extrabold truncate">{tr.title}</div>
+                    <div className="text-[11.5px] text-white/60 truncate">{tr.artist}</div>
+                  </div>
+                  {why?.total_score !== undefined ? (
+                    <div className="text-right shrink-0">
+                      <div className="text-[10px] text-white/45">Score</div>
+                      <div className="text-[15px] font-black text-emerald-300 tabular-nums">{why.total_score}</div>
+                    </div>
+                  ) : null}
+                </div>
+
+                {tr.reason ? (
+                  <div className="text-[11px] text-rose-200/90 font-semibold">{tr.reason}</div>
+                ) : null}
+
+                {why && why.source === 'pro_v5' ? (
+                  <div className="grid grid-cols-2 gap-1.5 text-[10.5px] pt-1 border-t border-white/10">
+                    <div className="bg-black/25 rounded-lg px-2 py-1">Audio: <strong>{why.audio_sim_pct}%</strong> <span className="text-white/50">(M:{why.mert_pct} T:{why.timbre_pct} R:{why.rhythm_pct} Mel:{why.melody_pct})</span></div>
+                    <div className="bg-black/25 rounded-lg px-2 py-1">DJ mix: <strong>{why.dj_trans >= 0 ? `+${why.dj_trans}` : why.dj_trans}</strong> <span className="text-white/50">({why.bpm} BPM · {why.camelot})</span></div>
+                    <div className="bg-black/25 rounded-lg px-2 py-1">{isEn ? 'Energy' : 'Energia'}: <strong>{why.energy_pct}%</strong> <span className="text-white/50">({isEn ? 'target' : 'cel'} {why.target_energy_pct}%, +{why.energy_fit})</span></div>
+                    <div className="bg-black/25 rounded-lg px-2 py-1">{isEn ? 'Taste & Niche' : 'Gust & Nisza'}: <strong className={why.taste_bias >= 0 ? 'text-emerald-300' : 'text-rose-300'}>{why.taste_bias >= 0 ? `+${why.taste_bias}` : why.taste_bias}</strong> / <strong>{why.niche_score >= 0 ? `+${why.niche_score}` : why.niche_score}</strong></div>
+                    {(why.scene_prompt_bonus !== 0 || why.markov_bonus !== 0) ? (
+                      <div className="bg-black/25 rounded-lg px-2 py-1">{isEn ? 'Scene/Markov' : 'Scena/Markov'}: <strong>+{((why.scene_prompt_bonus || 0) + (why.markov_bonus || 0)).toFixed(3)}</strong></div>
+                    ) : null}
+                    <div className="bg-black/25 rounded-lg px-2 py-1">{isEn ? 'Penalties' : 'Kary'}: <strong className="text-rose-300">-{((why.fatigue_pen || 0) + (why.mmr_pen || 0) + (why.art_pen || 0) + (why.rep_pen || 0)).toFixed(3)}</strong> <span className="text-white/45">(MMR:{why.mmr_pen} Zm:{why.fatigue_pen})</span></div>
+                  </div>
+                ) : why && why.source === 'ytm_radio_online' ? (
+                  <div className="text-[11px] text-sky-200/80 pt-1 border-t border-white/10">
+                    {isEn ? `Fallback online from YTM Watch-Next (local pool too small: ${why.pool_size})` : `Dobrano online z YTM Radio (mała lokalna pula: ${why.pool_size})`}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-white/55 pt-1 border-t border-white/10">
+                    {tr.origin === 'manual' ? (isEn ? 'Picked manually by user' : 'Dodano ręcznie przez użytkownika') : (isEn ? 'From active playlist' : 'Z otwartej playlisty')}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {tab === 'state' && (
+        <div className="flex flex-col gap-3">
+          <div className="grid grid-cols-2 gap-2 text-[12px]">
+            <div className="bg-white/6 border border-white/10 rounded-xl p-2.5">
+              <div className="text-[10px] text-white/50 uppercase">Skip Rate / Passa</div>
+              <div className="text-[16px] font-black">{st.skip_rate ?? 0}% <span className="text-[11px] text-white/55 font-semibold">· max {p5.max_streak ?? 0}</span></div>
+            </div>
+            <div className="bg-white/6 border border-white/10 rounded-xl p-2.5">
+              <div className="text-[10px] text-white/50 uppercase">Discovery / Complete</div>
+              <div className="text-[16px] font-black">{p5.discovery_success_rate ?? 0}% <span className="text-[11px] text-white/55 font-semibold">· {st.completions ?? 0}</span></div>
+            </div>
+            <div className="bg-white/6 border border-white/10 rounded-xl p-2.5">
+              <div className="text-[10px] text-white/50 uppercase">{isEn ? 'Session (+/-)' : 'Sesja (+ / -)'}</div>
+              <div className="text-[14px] font-bold">+{lastDec.session_pos_count ?? 0} / -{lastDec.session_neg_count ?? 0} <span className="text-[11px] text-white/55">({lastDec.session_anchors_count ?? 0} {isEn ? 'anchors' : 'kotwic'})</span></div>
+            </div>
+            <div className="bg-white/6 border border-white/10 rounded-xl p-2.5">
+              <div className="text-[10px] text-white/50 uppercase">{isEn ? 'Time / Clusters' : 'Pora / Klastry'}</div>
+              <div className="text-[14px] font-bold">{st.time_bucket || '—'} · #{activeClIdx}/{data?.overview?.clusters_count ?? 0}</div>
+            </div>
+          </div>
+
+          {activeCw && (
+            <div className="bg-white/6 border border-white/10 rounded-2xl p-3 flex flex-col gap-2">
+              <div className="flex items-center justify-between text-[12px] font-bold">
+                <span>{isEn ? `Learned weights — Cluster #${activeCw.cluster_idx}` : `Nauczone wagi AI — Klaster #${activeCw.cluster_idx}`}</span>
+                <span className="text-[10.5px] text-emerald-300">{activeCw.updates} {isEn ? 'updates' : 'aktualizacji'}</span>
+              </div>
+              {[
+                ['MERT (ogólne)', activeCw.w_mert, 0.65],
+                ['Timbre (barwa)', activeCw.w_tim, 0.40],
+                ['Rhythm (rytm)', activeCw.w_rhy, 0.40],
+                ['Melody (melodia)', activeCw.w_mel, 0.35],
+                ['DJ (BPM+Camelot)', activeCw.w_dj, 0.48],
+                ['Energy (energia)', activeCw.w_eng, 0.38],
+                ['Novelty (nisza)', activeCw.w_nov, 0.40],
+              ].map(([lbl, val, max]: any) => (
+                <div key={lbl} className="flex items-center gap-2 text-[11px]">
+                  <span className="w-28 truncate text-white/75">{lbl}</span>
+                  <div className="flex-1 h-2 rounded-full bg-white/10 overflow-hidden">
+                    <div className="h-full rounded-full bg-gradient-to-r from-rose-500 to-amber-400" style={{ width: `${Math.min(100, Math.round((Number(val) / max) * 100))}%` }} />
+                  </div>
+                  <span className="w-10 text-right tabular-nums font-bold">{Number(val).toFixed(2)}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {topLoved.length > 0 && (
+            <div className="bg-white/6 border border-white/10 rounded-2xl p-3 flex flex-col gap-1.5">
+              <div className="text-[12px] font-bold mb-1">{isEn ? 'Highest taste_score tracks' : 'Najwyższy wynik gustu (taste_score)'}</div>
+              {topLoved.map((t: any) => (
+                <div key={t.id} className="flex items-center justify-between gap-2 text-[11.5px] py-1 border-b last:border-b-0 border-white/8">
+                  <div className="truncate flex-1">{t.title} <span className="text-white/50">— {t.artist}</span></div>
+                  <span className="font-bold text-emerald-300 shrink-0">+{t.taste_score}{t.rating ? ` · ★${t.rating}` : ''}</span>
+                </div>
+              ))}
+            </div>
+          )}
+
+          {(cooldowns.length > 0 || bannedArts.length > 0) && (
+            <div className="bg-white/6 border border-white/10 rounded-2xl p-3 flex flex-col gap-1.5">
+              <div className="text-[12px] font-bold text-rose-300 mb-1">{isEn ? 'Cooldowns & Blocked' : 'Blokady i cooldowny AI'}</div>
+              {bannedArts.length > 0 && (
+                <div className="text-[11px] text-rose-200/90 mb-1">{isEn ? 'Banned artists:' : 'Zablokowani wykonawcy:'} {bannedArts.join(', ')}</div>
+              )}
+              {cooldowns.map((c: any) => (
+                <div key={c.id} className="flex items-center justify-between gap-2 text-[11px] py-1 border-b last:border-b-0 border-white/8">
+                  <div className="truncate flex-1">{c.title} <span className="text-white/50">({c.taste_score})</span></div>
+                  <span className="font-bold text-amber-300 shrink-0">{c.days_left}d</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === 'logs' && (
+        <div className="flex flex-col gap-1.5 max-h-[380px] overflow-y-auto pr-1">
+          {ledger.length === 0 ? (
+            <div className="text-[12px] text-white/55 text-center py-4">{isEn ? 'No reward/penalty events yet.' : 'Brak jeszcze zdarzeń nagród i kar.'}</div>
+          ) : ledger.map((ev: any, idx: number) => {
+            const w = Number(ev.weight || 0);
+            const cls = w > 0 ? 'bg-emerald-500/20 text-emerald-300 border-emerald-400/30' : (w < 0 ? 'bg-rose-500/20 text-rose-300 border-rose-400/30' : 'bg-white/10 text-white/70 border-white/15');
+            return (
+              <div key={idx} className="flex items-center justify-between gap-2 bg-white/5 border border-white/8 rounded-xl px-2.5 py-2 text-[11.5px]">
+                <div className="min-w-0 flex-1">
+                  <div className="font-bold truncate">{ev.title || ev.event_type}</div>
+                  <div className="text-[10.5px] text-white/55 truncate">
+                    {ev.event_type}{ev.orig_event ? ` (z ${ev.orig_event})` : ''}
+                    {ev.rating ? ` ★${ev.rating}/10` : ''}
+                    {ev.pos > 0 ? ` · ${ev.pos}s` : ''}{ev.dur > 0 ? `/${ev.dur}s` : ''}
+                    {` · suma: ${ev.taste_score}`}
+                    {ev.cooldown_days > 0 ? ` · CD ${ev.cooldown_days}d` : ''}
+                    {` · ${fmtTimeAgo(ev.ts)}`}
+                  </div>
+                </div>
+                <span className={`px-2 py-0.5 rounded-full border text-[11px] font-black tabular-nums shrink-0 ${cls}`}>
+                  {w > 0 ? `+${w}` : w}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {tab === 'rules' && (
+        <div className="flex flex-col gap-1.5">
+          <div className="text-[11px] text-white/65 leading-relaxed mb-1">
+            {isEn
+              ? 'Exact rewards & penalties used by AppDatabase + VectorEngine online RL:'
+              : 'Dokładne nagrody i kary używane przez AppDatabase + VectorEngine (uczenie online):'}
+          </div>
+          {rules.map((r: any) => (
+            <div key={r.event} className="bg-white/5 border border-white/8 rounded-xl px-2.5 py-2 text-[11px] flex flex-col gap-0.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-bold text-white">{r.label} <span className="text-white/40 font-mono">({r.event})</span></span>
+                <span className={`font-black tabular-nums ${String(r.cache_delta).startsWith('-') ? 'text-rose-300' : (String(r.cache_delta).startsWith('+') ? 'text-emerald-300' : 'text-white/70')}`}>
+                  {r.cache_delta}
+                </span>
+              </div>
+              <div className="text-[10px] text-white/55">
+                Sesja: {r.session_weight} · Klaster LR: {r.cluster_reward} · Cooldown: {r.cooldown}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+});
+
 function LiquidGlassShell() {
   const [lang, setLang] = useAppLang();
   const [qlMode, setQlMode] = useState<string>('queue');
@@ -2572,6 +2883,16 @@ function LiquidGlassShell() {
               window.showToast(nextVal ? (en ? 'Continuous analysis enabled' : 'Włączono analizę ciągłą') : (en ? 'Continuous analysis disabled' : 'Wyłączono analizę ciągłą'));
             }
           });
+        }
+        const vp = document.getElementById('viewport');
+        if (vp) {
+          let inspSlot = document.getElementById('pm-ai-inspector-slot');
+          if (!inspSlot) {
+            inspSlot = document.createElement('div');
+            inspSlot.id = 'pm-ai-inspector-slot';
+            vp.appendChild(inspSlot);
+          }
+          add('ai-inspector', inspSlot, <AiInspectorPanel lang={lang} />);
         }
       }
 

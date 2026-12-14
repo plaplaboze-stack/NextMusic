@@ -36,16 +36,17 @@
   window.__bumpQueueRevision = () => (++queueRevision);
 
   setInterval(() => {
-    if (typeof ytReady !== 'undefined' && ytReady && ytPlayer?.getCurrentTime && !state.isSeeking) {
-      lastPos = ytPlayer.getCurrentTime() || 0;
+    if (!state.isSeeking) {
+      const t = Number(window.__pmRealTimeSec?.() || 0);
+      if (t > 0 || window.__pmUsingNativePlayer) lastPos = t;
     }
-  }, 500);
+  }, 400);
 
   function sendEvent(eventType, track, extra = {}) {
     const p = (async () => {
       try {
-        const pos = Number.isFinite(extra.position_sec) ? extra.position_sec : (ytPlayer?.getCurrentTime?.() || 0);
-        const dur = Number.isFinite(extra.duration_sec) ? extra.duration_sec : (ytPlayer?.getDuration?.() || 0);
+        const pos = Number.isFinite(extra.position_sec) ? extra.position_sec : (window.__pmRealTimeSec?.() || 0);
+        const dur = Number.isFinite(extra.duration_sec) ? extra.duration_sec : (window.__pmRealDurSec?.() || 0);
         const res = await fetch('/api/event', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -62,7 +63,8 @@
             discovery: state.aiSettings.discovery,
             energy: state.aiSettings.energy,
             bpm_match: state.aiSettings.bpmMatch,
-            prompt: window.__pulseAiPrompt || '',
+            mood: (window.__activeHomeMood && window.__activeHomeMood !== 'Wszystko') ? window.__activeHomeMood : '',
+          prompt: window.__pulseAiPrompt || '',
             meta: extra.meta || {}
           })
         });
@@ -202,27 +204,42 @@
     }
   }
 
+  let consecutiveSkips = 0;
   function reportPreviousOutcome() {
     if (state.currentIndex < 0) return null;
     const prev = state.queue[state.currentIndex];
     if (!prev || prev._outcomeReported) return null;
     prev._outcomeReported = true;
 
-    const pState = ytPlayer?.getPlayerState ? ytPlayer.getPlayerState() : -1;
-    const pos = ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : lastPos;
-    const dur = ytPlayer?.getDuration ? ytPlayer.getDuration() : 0;
+    const isNative = Boolean(window.__pmUsingNativePlayer);
+    const pState = (!isNative && ytPlayer?.getPlayerState) ? ytPlayer.getPlayerState() : -1;
+    const pos = isNative
+      ? Number(window.__pmRealTimeSec?.() || lastPos || 0)
+      : Number(ytPlayer?.getCurrentTime ? ytPlayer.getCurrentTime() : (window.__pmRealTimeSec?.() || lastPos || 0));
+    const dur = isNative
+      ? Number(window.__pmRealDurSec?.() || 0)
+      : Number(ytPlayer?.getDuration ? ytPlayer.getDuration() : (window.__pmRealDurSec?.() || 0));
+
+    const isComplete = (pState === 0) || (dur > 8 && (pos / dur) >= 0.85) || (dur > 20 && (dur - pos) <= 10);
+    const earlyThresh = dur > 15 ? Math.max(6.0, Math.min(18.0, dur * 0.10)) : 6.0;
     let ev = '';
-    if (pState === 0) {
+    if (isComplete) {
       ev = 'complete';
-      sendEvent('complete', prev, { play_id: prev.playId || '', position_sec: dur, duration_sec: dur });
-    } else if (pos > 0.2) {
-      if (pos <= 5.0) ev = 'skip_early';
-      else if (dur > 0 && (pos / dur) >= 0.80) ev = 'skip_late';
-      else ev = 'skip_mid';
+      consecutiveSkips = 0;
+      sendEvent('complete', prev, { play_id: prev.playId || '', position_sec: dur > 0 ? dur : pos, duration_sec: dur });
+    } else if (pos > 0.3) {
+      if (pos <= earlyThresh) { ev = 'skip_early'; consecutiveSkips++; }
+      else if (dur > 0 && (pos / dur) >= 0.78) { ev = 'skip_late'; consecutiveSkips = 0; }
+      else { ev = 'skip_mid'; consecutiveSkips++; }
       sendEvent(ev, prev, { play_id: prev.playId || '', position_sec: pos, duration_sec: dur });
     }
-    return ev ? { eventType: ev, track: prev } : null;
+    return ev ? { eventType: ev, track: prev, consecutiveSkips } : null;
   }
+  window.__reportPreviousOutcome = reportPreviousOutcome;
+  window.__shouldRefreshTailForSkip = (prevOut) => {
+    if (!prevOut) return false;
+    return (prevOut.eventType === 'skip_early' && prevOut.track?.origin === 'ai') || (prevOut.consecutiveSkips >= 2);
+  };
 
   const origPlayTrackList = window.playTrackList;
   window.playTrackList = function (tracks, index) {
@@ -272,7 +289,7 @@
         ytPlayer.setVolume(tr.target_volume);
       }
     }
-    if (prevOut && prevOut.eventType === 'skip_early' && prevOut.track?.origin === 'ai') {
+    if (window.__shouldRefreshTailForSkip?.(prevOut)) {
       fetchAiRecommendations({ replaceAiTail: true, skipTrigger: 'skip_early', rejectedId: prevOut.track.id });
     } else if (state.queue.length - 1 - idx <= 2) {
       fetchAiRecommendations({ replaceAiTail: false, skipTrigger: 'prefetch' });
@@ -5163,7 +5180,7 @@
         window.showToast?.('Usunięto z Polubionej muzyki');
       } else {
         list.unshift(tr);
-        window.sendEvent?.('complete', tr);
+        window.sendEvent?.('like', tr);
         window.showToast?.('Dodano do Polubionej muzyki');
       }
       renderTrackSheet();
@@ -5175,6 +5192,7 @@
       const item = window.__tagQueueTrack ? window.__tagQueueTrack({ ...tr }, 'manual') : tr;
       q.splice(cur + 1, 0, item);
       window.__bumpQueueRevision?.();
+      window.sendEvent?.('queue_add', item, { meta: { play_next: true } });
       window.showToast?.(`Następny utwór: ${tr.title}`);
       closeTrackSheet();
       if (window.state?.view === 'ai-queue') window.render?.();
@@ -5236,7 +5254,7 @@
     document.getElementById('pm-ts-lib').onclick = () => {
       const list = window.state?.likedTracks || [];
       if (!list.some(x => x.id === tr.id)) list.unshift(tr);
-      window.sendEvent?.('complete', tr);
+      window.sendEvent?.('save', tr);
       window.showToast?.(`Zapisano „${tr.title}” w Bibliotece`);
       closeTrackSheet();
     };
@@ -5427,6 +5445,13 @@ window.addEventListener('pm-lang-changed', () => {
 
   window.seekToSec = function (sec) {
     const s = Math.max(0, Number(sec || 0));
+    const prevPos = Number(window.__pmRealTimeSec?.() || lastPos || 0);
+    const dur = Number(window.__pmRealDurSec?.() || 0);
+    const curTr = window.state?.queue?.[window.state?.currentIndex];
+    if (prevPos - s > 4.0 && curTr) {
+      window.sendEvent?.('seek_back', curTr, { play_id: curTr.playId || '', position_sec: s, duration_sec: dur });
+    }
+    lastPos = s;
     if (window.__pmUsingNativePlayer) {
       window.__pmNativeState.posSec = s;
       fetch('/api/native-player/cmd', {
@@ -5469,6 +5494,7 @@ window.addEventListener('pm-lang-changed', () => {
     loadBeatsForTrack(tr);
 
     if (isAndroidApk) {
+      const prevOut = (window.state?.currentIndex >= 0) ? window.__reportPreviousOutcome?.() : null;
       const seq = ++lastNativeCmdSeq;
       const playUrl = tr.audioUrl
         ? ('http://127.0.0.1:8000' + tr.audioUrl)
@@ -5520,9 +5546,13 @@ window.addEventListener('pm-lang-changed', () => {
         })
       }).catch(() => {});
 
-      const tailLeft = (window.state.queue?.length || 0) - 1 - idx;
-      if (tailLeft <= 2) {
-        window.fetchAiRecommendations?.({ replaceAiTail: false, skipTrigger: 'prefetch' });
+      if (window.__shouldRefreshTailForSkip?.(prevOut)) {
+        window.fetchAiRecommendations?.({ replaceAiTail: true, skipTrigger: prevOut.eventType, rejectedId: prevOut.track?.id || '' });
+      } else {
+        const tailLeft = (window.state.queue?.length || 0) - 1 - idx;
+        if (tailLeft <= 2) {
+          window.fetchAiRecommendations?.({ replaceAiTail: false, skipTrigger: 'prefetch' });
+        }
       }
       return;
     }

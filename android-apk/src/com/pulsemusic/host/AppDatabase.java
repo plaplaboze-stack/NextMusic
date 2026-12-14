@@ -120,6 +120,8 @@ public class AppDatabase extends SQLiteOpenHelper {
         if ("manual_play".equals(evType)) return 4.0;
         if ("search".equals(evType)) return 0.2;
         if ("skip_dislike".equals(evType)) return -3.0;
+        if ("like".equals(evType)) return 3.5;
+        if ("save".equals(evType)) return 2.0;
         if ("track_rating".equals(evType)) return 0.0;
         return 0.0;
     }
@@ -185,9 +187,9 @@ public class AppDatabase extends SQLiteOpenHelper {
                 new Object[]{vid, title, artist, thumb, fb, addP, addS, lp, w, cdUntil, now, addP, addS, lp, lp, w, cdUntil}
             );
         }
-        updateClusterWeightsFromEvent(vid, evType);
+        updateClusterWeightsFromEvent(vid, evType, rating);
         if ("track_rating".equals(evType) && rating > 0 && !vid.isEmpty()) { try { db.execSQL("UPDATE tracks_cache SET user_rating = ? WHERE video_id = ?", new Object[]{rating, vid}); } catch (Throwable ignored) {} }
-        if (("play_start".equals(evType) || "manual_play".equals(evType) || ("track_rating".equals(evType) && rating >= 8)) && !artist.isEmpty()) recordArtistCoplay(artist, now);
+        if (("play_start".equals(evType) || "manual_play".equals(evType) || "like".equals(evType) || ("track_rating".equals(evType) && rating >= 8)) && !artist.isEmpty()) recordArtistCoplay(artist, now);
         return evType;
     }
 
@@ -390,7 +392,7 @@ public class AppDatabase extends SQLiteOpenHelper {
         public boolean isExplicit;
     }
 
-    private static class PlayAgg {
+    private static class PlayAgg { boolean hasLike, hasSave;
         String videoId = "";
         String artist = "";
         long ts = 0;
@@ -454,6 +456,8 @@ public class AppDatabase extends SQLiteOpenHelper {
             if (ts >= g.ts) { g.ts = ts; g.hour = hr; }
             if ("manual_play".equals(et)) g.hasManual = true;
             else if ("queue_add".equals(et)) g.hasQueue = true;
+            else if ("like".equals(et)) g.hasLike = true;
+            else if ("save".equals(et)) g.hasSave = true;
             else if ("seek_back".equals(et)) g.hasSeekBack = true;
             else if ("complete".equals(et)) g.hasComplete = true;
             else if ("skip_late".equals(et)) g.hasSkipLate = true;
@@ -471,7 +475,7 @@ public class AppDatabase extends SQLiteOpenHelper {
             ps.artist = g.artist;
             ps.ts = g.ts;
             ps.hour = g.hour;
-            ps.isExplicit = g.hasManual || g.hasQueue || g.hasSeekBack;
+            ps.isExplicit = g.hasManual || g.hasQueue || g.hasSeekBack || g.hasLike || g.hasSave;
             if (g.hasSkipDislike) { ps.outcome = "skip_dislike"; ps.weight = -1.40; }
             else if (g.hasSkipMood) { ps.outcome = "skip_mood"; ps.weight = -1.15; }
             else if (g.hasSkipEarly) { ps.outcome = "skip_early"; ps.weight = -0.90; }
@@ -480,6 +484,8 @@ public class AppDatabase extends SQLiteOpenHelper {
                 double pw = 0.0;
                 if (g.hasManual) pw += 1.25;
                 if (g.hasQueue) pw += 0.90;
+                if (g.hasLike) pw += 1.20;
+                if (g.hasSave) pw += 0.85;
                 if (g.hasSeekBack) pw += 1.10;
                 if (g.hasComplete) pw += 0.90;
                 else if (g.hasSkipLate) pw += 0.50;
@@ -665,16 +671,18 @@ public class AppDatabase extends SQLiteOpenHelper {
         return w;
     }
 
-    private void updateClusterWeightsFromEvent(String vid, String evType) {
+    private void updateClusterWeightsFromEvent(String vid, String evType, int rating) {
         if (vid == null || vid.isEmpty()) return;
         double reward = 0.0;
         if ("seek_back".equals(evType)) reward = 1.0;
+        else if ("like".equals(evType)) reward = 0.90;
+        else if ("save".equals(evType)) reward = 0.70;
         else if ("complete".equals(evType)) reward = 0.80;
         else if ("skip_late".equals(evType)) reward = 0.30;
         else if ("skip_mid".equals(evType)) reward = -0.40;
         else if ("skip_early".equals(evType)) reward = -0.90;
         else if ("skip_dislike".equals(evType)) reward = -1.0;
-        else if ("track_rating".equals(evType)) reward = 0.7;
+        else if ("track_rating".equals(evType)) reward = rating >= 6 ? ((rating - 5.0) / 5.0) : ((rating - 5.0) / 4.5);
         else return;
 
         long now = System.currentTimeMillis() / 1000L;
@@ -1012,5 +1020,123 @@ public class AppDatabase extends SQLiteOpenHelper {
 
     private int scalarInt(String sql) {
         Cursor c = getReadableDatabase().rawQuery(sql, null); int v = c.moveToFirst() ? c.getInt(0) : 0; c.close(); return v;
+    }
+
+    public synchronized JSONObject getAiInspector(VectorEngine eng, BackgroundWorker w) {
+        JSONObject out = new JSONObject();
+        long now = System.currentTimeMillis() / 1000L;
+        try {
+            out.put("stats", getStats(eng, w));
+            out.put("overview", eng.getOverview());
+            out.put("last_decision", eng.lastRecSnapshot != null ? eng.lastRecSnapshot : new JSONObject());
+            out.put("favorite_candidates", getFavoriteCandidates());
+
+            JSONArray rules = new JSONArray();
+            Object[][] ruleRows = new Object[][]{
+                {"manual_play", "Reczny wybor utworu", "+4.0", "+1.25", "—", "0d"},
+                {"like", "Polubienie utworu", "+3.5", "+1.20", "+0.90", "0d"},
+                {"seek_back", "Cofniecie odsluchu (>4s)", "+3.0", "+1.10", "+1.00", "0d"},
+                {"queue_add", "Dodanie do kolejki / Jako nastepny", "+2.5", "+0.90", "—", "0d"},
+                {"save", "Zapis w bibliotece", "+2.0", "+0.85", "+0.70", "0d"},
+                {"complete", "Pelny odsluch (>=85% lub koniec)", "+1.0", "+0.90", "+0.80", "0d"},
+                {"skip_late", "Pozny skip (>=78%)", "+0.3", "+0.50", "+0.30", "0d"},
+                {"search", "Wyszukiwanie", "+0.2", "—", "—", "0d"},
+                {"skip_mid", "Srodkowy skip (18s..78%)", "-0.8", "-0.35", "-0.40", "0d"},
+                {"skip_early", "Wczesny skip (<10% / 6-18s)", "-2.0", "-0.90", "-0.90", "0d (lub -> skip_mood na lubianym)"},
+                {"skip_mood", "Inny nastroj (tylko ta sesja)", "0.0", "-1.15", "—", "1h w sesji (zmienia klaster)"},
+                {"skip_heard", "Juz znam", "0.0", "—", "—", "14 dni"},
+                {"skip_dislike", "Nie lubie", "-3.0", "-1.40", "-1.00", "180 dni"},
+                {"track_rating", "Ocena 1..10", "-4.5 .. +7.5", "—", "-0.89 .. +1.0", "1=180d, 2=45d, 3=7d"}
+            };
+            for (Object[] rr : ruleRows) {
+                rules.put(new JSONObject()
+                    .put("event", rr[0]).put("label", rr[1])
+                    .put("cache_delta", rr[2]).put("session_weight", rr[3])
+                    .put("cluster_reward", rr[4]).put("cooldown", rr[5]));
+            }
+            out.put("rules", rules);
+
+            JSONArray ledger = new JSONArray();
+            Cursor cL = getReadableDatabase().rawQuery(
+                "SELECT e.ts, e.hour, e.event_type, e.video_id, e.title, e.artist, round(e.position_sec,1), round(e.duration_sec,1), e.weight, e.rating, e.meta, " +
+                "COALESCE(tc.taste_score, 0), COALESCE(tc.cooldown_until, 0) " +
+                "FROM events e LEFT JOIN tracks_cache tc ON tc.video_id = e.video_id " +
+                "ORDER BY e.id DESC LIMIT 30", null);
+            while (cL.moveToNext()) {
+                try {
+                    long cd = cL.getLong(12);
+                    int cdDays = cd > now ? (int) Math.ceil((cd - now) / 86400.0) : 0;
+                    String origEv = "";
+                    try { origEv = new JSONObject(cL.getString(10)).optString("orig_event", ""); } catch (Throwable ignored) {}
+                    ledger.put(new JSONObject()
+                        .put("ts", cL.getLong(0))
+                        .put("hour", cL.getInt(1))
+                        .put("event_type", cL.getString(2))
+                        .put("orig_event", origEv)
+                        .put("video_id", cL.getString(3))
+                        .put("title", cL.getString(4))
+                        .put("artist", cL.getString(5))
+                        .put("pos", cL.getDouble(6))
+                        .put("dur", cL.getDouble(7))
+                        .put("weight", cL.getDouble(8))
+                        .put("rating", cL.getInt(9))
+                        .put("taste_score", Math.round(cL.getDouble(11) * 100.0) / 100.0)
+                        .put("cooldown_days", cdDays));
+                } catch (Throwable ignored) {}
+            }
+            cL.close();
+            out.put("recent_ledger", ledger);
+
+            JSONArray cwArr = new JSONArray();
+            try {
+                Cursor cW = getReadableDatabase().rawQuery("SELECT * FROM cluster_weights ORDER BY cluster_idx ASC", null);
+                int idxC = cW.getColumnIndex("cluster_idx");
+                int iM = cW.getColumnIndex("w_mert"), iT = cW.getColumnIndex("w_tim"), iR = cW.getColumnIndex("w_rhy"),
+                    iMl = cW.getColumnIndex("w_mel"), iD = cW.getColumnIndex("w_dj"), iE = cW.getColumnIndex("w_eng"),
+                    iN = cW.getColumnIndex("w_nov"), iU = cW.getColumnIndex("updates");
+                while (cW.moveToNext()) {
+                    cwArr.put(new JSONObject()
+                        .put("cluster_idx", idxC >= 0 ? cW.getInt(idxC) : 0)
+                        .put("w_mert", iM >= 0 ? Math.round(cW.getDouble(iM) * 1000.0) / 1000.0 : 0.45)
+                        .put("w_tim", iT >= 0 ? Math.round(cW.getDouble(iT) * 1000.0) / 1000.0 : 0.20)
+                        .put("w_rhy", iR >= 0 ? Math.round(cW.getDouble(iR) * 1000.0) / 1000.0 : 0.15)
+                        .put("w_mel", iMl >= 0 ? Math.round(cW.getDouble(iMl) * 1000.0) / 1000.0 : 0.10)
+                        .put("w_dj", iD >= 0 ? Math.round(cW.getDouble(iD) * 1000.0) / 1000.0 : 0.28)
+                        .put("w_eng", iE >= 0 ? Math.round(cW.getDouble(iE) * 1000.0) / 1000.0 : 0.20)
+                        .put("w_nov", iN >= 0 ? Math.round(cW.getDouble(iN) * 1000.0) / 1000.0 : 0.25)
+                        .put("updates", iU >= 0 ? cW.getInt(iU) : 0));
+                }
+                cW.close();
+            } catch (Throwable ignored) {}
+            out.put("cluster_weights", cwArr);
+
+            JSONArray loved = new JSONArray();
+            Cursor cTop = getReadableDatabase().rawQuery(
+                "SELECT video_id, title, artist, taste_score, play_count, COALESCE(user_rating, 0) FROM tracks_cache WHERE taste_score > 0 ORDER BY taste_score DESC LIMIT 8", null);
+            while (cTop.moveToNext()) {
+                loved.put(new JSONObject()
+                    .put("id", cTop.getString(0)).put("title", cTop.getString(1)).put("artist", cTop.getString(2))
+                    .put("taste_score", Math.round(cTop.getDouble(3) * 100.0) / 100.0)
+                    .put("play_count", cTop.getInt(4)).put("rating", cTop.getInt(5)));
+            }
+            cTop.close();
+            out.put("top_loved", loved);
+
+            JSONArray cds = new JSONArray();
+            Cursor cCd = getReadableDatabase().rawQuery(
+                "SELECT video_id, title, artist, taste_score, cooldown_until, COALESCE(user_rating, 0) FROM tracks_cache WHERE cooldown_until > ? ORDER BY cooldown_until DESC LIMIT 12",
+                new String[]{String.valueOf(now)});
+            while (cCd.moveToNext()) {
+                int days = (int) Math.ceil((cCd.getLong(4) - now) / 86400.0);
+                cds.put(new JSONObject()
+                    .put("id", cCd.getString(0)).put("title", cCd.getString(1)).put("artist", cCd.getString(2))
+                    .put("taste_score", Math.round(cCd.getDouble(3) * 100.0) / 100.0)
+                    .put("days_left", days).put("rating", cCd.getInt(5)));
+            }
+            cCd.close();
+            out.put("cooldowns", cds);
+            out.put("banned_artists", getTasteContext().optJSONArray("banned_artists"));
+        } catch (Throwable ignored) {}
+        return out;
     }
 }
