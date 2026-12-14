@@ -3374,7 +3374,7 @@
     const playing = isRealPlaying();
     document.querySelectorAll('#np-play, .np-play-btn, .ctrl-play, .ql-mini-play').forEach((btn) => {
       if (!btn.querySelector('.pm-pp-morph')) btn.innerHTML = MORPH_HTML;
-      btn.classList.toggle('is-playing', playing);
+      if (btn.classList.contains('is-playing') !== playing) btn.classList.toggle('is-playing', playing);
     });
   }
 
@@ -3470,8 +3470,8 @@
     const qt = document.getElementById('ql-title');
     const qa = document.getElementById('ql-artist');
     const qimg = document.getElementById('ql-thumb');
-    if (qt && title) qt.textContent = title;
-    if (qa && artist) qa.textContent = artist;
+    if (qt && title && qt.textContent !== title) qt.textContent = title;
+    if (qa && artist && qa.textContent !== artist) qa.textContent = artist;
     if (qimg && thumb && qimg.getAttribute('src') !== thumb) qimg.src = thumb;
 
     const mini = ensureQlMiniHeader();
@@ -3479,8 +3479,8 @@
       const mt = mini.querySelector('.ql-mini-title');
       const ma = mini.querySelector('.ql-mini-artist');
       const mi = mini.querySelector('.ql-mini-img');
-      if (mt && title) mt.textContent = title;
-      if (ma) ma.textContent = artist;
+      if (mt && title && mt.textContent !== title) mt.textContent = title;
+      if (ma && ma.textContent !== artist) ma.textContent = artist;
       if (mi && thumb && mi.getAttribute('src') !== thumb) mi.src = thumb;
     }
   }
@@ -3602,29 +3602,31 @@
     #ql-sheet {
       position: fixed;
       inset: 0;
-      z-index: 92;
+      z-index: 150 !important;
       padding: 0 !important;
       overflow: hidden !important;
       display: none;
       background: transparent !important;
       pointer-events: none;
+      backface-visibility: hidden;
+      -webkit-backface-visibility: hidden;
     }
     #ql-sheet.open { display: block !important; }
     #ql-sheet.mode-queue {
-      background: linear-gradient(180deg, rgba(30,16,26,0.98) 0%, rgba(10,10,14,0.99) 100%) !important;
+      background: linear-gradient(180deg, rgba(22,16,26,0.98) 0%, rgba(9,9,13,0.99) 100%) !important;
       pointer-events: auto;
       display: none;
       flex-direction: column;
       height: 100dvh !important;
-      padding: 12px 14px calc(16px + env(safe-area-inset-bottom)) !important;
+      padding: calc(12px + env(safe-area-inset-top)) 14px calc(16px + env(safe-area-inset-bottom)) !important;
     }
     #ql-sheet.mode-queue.open { display: flex !important; }
 
     .ql-lyr-backdrop {
       position: absolute;
       inset: 0;
-      background: linear-gradient(180deg, #1b0d16 0%, #0b090e 65%, #07070a 100%);
-      transition: opacity 0.28s ease;
+      background: linear-gradient(180deg, rgba(14,12,20,0.94) 0%, rgba(7,7,11,0.98) 70%, #060609 100%);
+      transition: opacity 0.28s ease, background 0.6s ease;
       pointer-events: auto;
       z-index: 1;
     }
@@ -3637,14 +3639,14 @@
     .ql-mini-head-lyr {
       position: relative;
       z-index: 2;
-      margin: 12px 14px 0;
+      margin: calc(10px + env(safe-area-inset-top)) 14px 0;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
       padding: 8px 10px;
-      border-radius: 16px;
-      background: rgba(34, 24, 34, 0.96);
+      border-radius: 18px;
+      background: rgba(24, 18, 28, 0.94);
       border: 1px solid rgba(255,255,255,0.16);
       pointer-events: auto;
       flex-shrink: 0;
@@ -3664,21 +3666,22 @@
       position: absolute;
       left: 0;
       right: 0;
-      top: 76px;
+      top: calc(74px + env(safe-area-inset-top));
       bottom: 0;
       z-index: 3;
       display: flex;
       flex-direction: column;
-      border-radius: 26px 26px 0 0;
-      background: linear-gradient(180deg, rgba(44,24,34,0.88) 0%, rgba(14,12,18,0.94) 100%);
+      border-radius: 28px 28px 0 0;
+      background: linear-gradient(180deg, rgba(28,20,32,0.97) 0%, rgba(9,9,13,0.99) 100%);
       border-top: 1px solid rgba(255,255,255,0.22);
-      box-shadow: 0 -16px 40px rgba(0,0,0,0.65), inset 0 1px 0 rgba(255,255,255,0.28);
-      padding: 8px 14px 0;
+      box-shadow: 0 -18px 46px rgba(0,0,0,0.72), inset 0 1px 0 rgba(255,255,255,0.26);
+      padding: 8px 16px 0;
       overflow: hidden;
       pointer-events: auto;
       transform: translate3d(0, 100%, 0);
       transition: transform 0.34s cubic-bezier(0.22, 1.18, 0.36, 1);
       will-change: transform;
+      backface-visibility: hidden;
     }
     #ql-sheet.open:not(.mode-queue) .ql-sheet-drawer {
       transform: translate3d(0, 0px, 0);
@@ -3710,7 +3713,7 @@
       overflow-y: auto !important;
       -webkit-overflow-scrolling: touch !important;
       touch-action: pan-y !important;
-      padding-bottom: calc(36px + env(safe-area-inset-bottom)) !important;
+      padding-bottom: calc(44px + env(safe-area-inset-bottom)) !important;
     }
 
     .ql-drawer-grip-bar {
@@ -3718,6 +3721,7 @@
       flex-direction: column;
       align-items: center;
       padding: 2px 0 10px;
+      border-bottom: 1px solid rgba(255,255,255,0.08);
       flex-shrink: 0;
       touch-action: none;
       cursor: grab;
@@ -3727,44 +3731,117 @@
       height: 4px;
       border-radius: 999px;
       background: rgba(255,255,255,0.34);
-      margin-bottom: 8px;
+      margin-bottom: 10px;
     }
     .ql-drawer-title-row {
       width: 100%;
       display: flex;
       align-items: center;
       justify-content: space-between;
+      gap: 6px;
+    }
+    .ql-lyr-tools {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      flex-wrap: wrap;
+      justify-content: flex-end;
+    }
+    .ql-lyr-tool-btn {
+      height: 30px;
+      padding: 0 9px;
+      border-radius: 999px;
+      border: 1px solid rgba(255,255,255,0.16);
+      background: rgba(255,255,255,0.08);
+      color: rgba(255,255,255,0.85);
+      font-size: 11px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      cursor: pointer;
+    }
+    .ql-lyr-tool-btn.active {
+      background: rgba(255,46,76,0.28);
+      border-color: rgba(255,105,130,0.55);
+      color: #fff;
     }
     .lyrics-float-bar { display: none !important; }
+    .lyrics-scroll {
+      display: flex !important;
+      flex-direction: column !important;
+      gap: 10px !important;
+      padding: 22px 2px 38vh !important;
+    }
     .lyric-line {
-      font-size: 21px !important;
+      font-size: 22px !important;
       font-weight: 700 !important;
-      line-height: 1.36 !important;
+      line-height: 1.42 !important;
+      letter-spacing: -0.015em !important;
       color: rgba(255,255,255,0.34) !important;
       filter: none !important;
-      transition: color 0.18s ease, background 0.18s ease !important;
-      padding: 7px 10px !important;
-      border-radius: 12px !important;
-      transform: none !important;
+      transition: color 0.16s ease, background 0.16s ease !important;
+      padding: 10px 14px !important;
+      border-radius: 16px !important;
+      cursor: pointer;
     }
-    .lyric-line.past { color: rgba(255,255,255,0.22) !important; }
+    .lyric-line.past { color: rgba(255,255,255,0.20) !important; }
     .lyric-line.active {
       color: #ffffff !important;
       font-weight: 800 !important;
-      background: rgba(255,255,255,0.13) !important;
-      box-shadow: inset 0 1px 0 rgba(255,255,255,0.26) !important;
-      text-shadow: none !important;
+      background: rgba(255,255,255,0.14) !important;
+      box-shadow: inset 0 1px 0 rgba(255,255,255,0.28), 0 8px 24px rgba(0,0,0,0.28) !important;
+    }
+    .lyric-tr {
+      font-size: 14px !important;
+      font-weight: 500 !important;
+      color: rgba(252,165,165,0.92) !important;
+      margin-top: 5px !important;
+      line-height: 1.38 !important;
     }
   `;
   document.head.appendChild(st);
 
+  const TRANS_LANGS = ['en', 'pl', 'de', 'es', 'fr', 'uk', 'it', 'pt', 'ja'];
+  function getTargetTransLang() {
+    const saved = localStorage.getItem('pm_trans_lang');
+    if (saved) return saved;
+    const appL = window.__getLang?.();
+    if (appL) return appL === 'pl' ? 'pl' : 'en';
+    const nav = (navigator.language || 'en').slice(0, 2).toLowerCase();
+    return TRANS_LANGS.includes(nav) ? nav : 'en';
+  }
+  function getLyricsNudgeMs() {
+    const v = Number(localStorage.getItem('pm_lyrics_nudge_ms') || 0);
+    return Number.isFinite(v) ? v : 0;
+  }
+  window.__getLyricsNudgeMs = getLyricsNudgeMs;
+
   let uMode = 'queue';
   let uHalf = false;
   let uLyrics = null;
+  let uTransLines = null;
+  let uShowTrans = localStorage.getItem('pm_auto_tr') === '1';
+  let uTransLang = getTargetTransLang();
   let uAutoScroll = true;
   let uTrackId = '';
   let uFetchSeq = 0;
   let uLastActive = -99;
+
+  function applyPaletteToDrawer() {
+    const pal = window.__pmCoverPalette;
+    const dr = document.getElementById('ql-sheet-drawer');
+    const bd = document.getElementById('ql-lyr-backdrop');
+    if (pal && dr && uMode === 'lyrics') {
+      dr.style.background = `linear-gradient(180deg, rgba(${Math.round(pal.r1 * 0.72)},${Math.round(pal.g1 * 0.72)},${Math.round(pal.b1 * 0.72)},0.96) 0%, rgba(10,9,14,0.98) 100%)`;
+    } else if (dr) {
+      dr.style.background = '';
+    }
+    if (pal && bd) {
+      bd.style.background = `radial-gradient(circle at 20% 10%, rgba(${pal.r1},${pal.g1},${pal.b1},0.48), transparent 55%), rgba(7,7,11,0.95)`;
+    }
+  }
+  window.addEventListener('pm-cover-palette', applyPaletteToDrawer);
 
   function ensureCleanQlDom() {
     let sh = document.getElementById('ql-sheet');
@@ -3772,6 +3849,8 @@
     sh = document.createElement('div');
     sh.id = 'ql-sheet';
     sh.className = 'ql-sheet';
+    const isEn = window.__getLang?.() === 'en';
+    const nudgeSec = (getLyricsNudgeMs() / 1000).toFixed(1);
     sh.innerHTML = `
       <div class="ql-lyr-backdrop" id="ql-lyr-backdrop"></div>
       <div class="ql-queue-grip" id="ql-queue-grip"></div>
@@ -3787,7 +3866,7 @@
           <button class="ctrl-btn" id="ql-prev" style="color:#fff"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg></button>
           <button class="ctrl-btn" id="ql-play" style="color:#fff"><svg id="ql-play-ico" viewBox="0 0 24 24" width="24" height="24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg></button>
           <button class="ctrl-btn" id="ql-next" style="color:#fff"><svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg></button>
-          <button class="icon-circle-btn ios27-pill" id="ql-close" style="width:32px;height:32px;margin-left:4px" aria-label="Zamknij">
+          <button class="icon-circle-btn ios27-pill" id="ql-close" style="width:32px;height:32px;margin-left:4px" aria-label="Close">
             <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
           </button>
         </div>
@@ -3795,20 +3874,29 @@
 
       <div class="ql-tabs" style="position:relative;z-index:2">
         <div class="ql-tab-pills">
-          <button class="ql-tab-btn" data-m="queue">Kolejka</button>
-          <button class="ql-tab-btn" data-m="lyrics">Tekst</button>
+          <button class="ql-tab-btn" data-m="queue">${isEn ? 'Queue' : 'Kolejka'}</button>
+          <button class="ql-tab-btn" data-m="lyrics">${isEn ? 'Lyrics' : 'Tekst'}</button>
         </div>
-        <button class="mini-btn ios27-pill" id="ql-save-btn">+ Zapisz</button>
+        <button class="mini-btn ios27-pill" id="ql-save-btn">+ ${isEn ? 'Save' : 'Zapisz'}</button>
       </div>
 
       <div class="ql-sheet-drawer" id="ql-sheet-drawer">
         <div class="ql-drawer-grip-bar" id="ql-drawer-grip">
           <div class="ql-grip-pill"></div>
           <div class="ql-drawer-title-row">
-            <span style="font-size:19px;font-weight:800;color:#fff">${window.__t?.('Tekst', 'Lyrics') || 'Tekst'}</span>
-            <button class="icon-circle-btn ios27-pill" id="ql-lyr-x-btn" style="width:32px;height:32px" aria-label="Zamknij">
-              <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
-            </button>
+            <span style="font-size:18px;font-weight:800;color:#fff;shrink:0">${isEn ? 'Lyrics' : 'Tekst'}</span>
+            <div class="ql-lyr-tools">
+              <button type="button" class="ql-lyr-tool-btn" id="ql-u-nudge-m" title="-0.2s">-0.2s</button>
+              <span id="ql-u-nudge-val" style="font-size:10.5px;font-weight:700;color:rgba(255,255,255,0.65);min-width:30px;text-align:center">${Number(nudgeSec) > 0 ? '+' + nudgeSec : nudgeSec}s</span>
+              <button type="button" class="ql-lyr-tool-btn" id="ql-u-nudge-p" title="+0.2s">+0.2s</button>
+              <button type="button" class="ql-lyr-tool-btn ${uAutoScroll ? 'active' : ''}" id="ql-u-auto">${isEn ? 'Auto' : 'Auto'}</button>
+              <button type="button" class="ql-lyr-tool-btn ${uShowTrans ? 'active' : ''}" id="ql-u-tr">${isEn ? 'Tr:' : 'Tł:'} ${uTransLang.toUpperCase()}</button>
+              <button type="button" class="ql-lyr-tool-btn" id="ql-u-lang" title="Language">${uTransLang.toUpperCase()}</button>
+              <button type="button" class="ql-lyr-tool-btn" id="ql-u-copy">${isEn ? 'Copy' : 'Kopiuj'}</button>
+              <button type="button" class="icon-circle-btn ios27-pill" id="ql-lyr-x-btn" style="width:30px;height:30px" aria-label="Close">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M19 6.41L17.59 5 12 10.59 6.41 5 5 6.41 10.59 12 5 17.59 6.41 19 12 13.41 17.59 19 19 17.59 13.41 12z"/></svg>
+              </button>
+            </div>
           </div>
         </div>
         <div class="ql-body" id="ql-body"></div>
@@ -3845,7 +3933,69 @@
     };
     window.closeQlSheet = closeSheet;
 
-    // 1. Płynne zamykanie Kolejki gestem w dół (ruch w górę ZAWSZE scrolluje listę!)
+    const updateNudge = (deltaMs) => {
+      const next = Math.max(-5000, Math.min(5000, getLyricsNudgeMs() + deltaMs));
+      localStorage.setItem('pm_lyrics_nudge_ms', String(next));
+      const vEl = document.getElementById('ql-u-nudge-val');
+      const secStr = (next / 1000).toFixed(1);
+      if (vEl) vEl.textContent = `${next > 0 ? '+' : ''}${secStr}s`;
+      uLastActive = -99;
+    };
+    document.getElementById('ql-u-nudge-m').onclick = (e) => { e.stopPropagation(); updateNudge(-200); };
+    document.getElementById('ql-u-nudge-p').onclick = (e) => { e.stopPropagation(); updateNudge(200); };
+
+    const runTranslate = async () => {
+      if (!uLyrics?.plain?.length) return;
+      window.showToast?.((isEn ? 'Translating to ' : 'Tłumaczę na ') + uTransLang.toUpperCase() + '...');
+      try {
+        const r = await fetch('/api/translate', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ lines: uLyrics.plain, target: uTransLang })
+        });
+        if (r.ok) { const d = await r.json(); uTransLines = d.translated || null; }
+      } catch {}
+    };
+
+    document.getElementById('ql-u-auto').onclick = (e) => {
+      e.stopPropagation();
+      uAutoScroll = !uAutoScroll;
+      e.currentTarget.classList.toggle('active', uAutoScroll);
+      if (uAutoScroll) {
+        window.__lyrHoldUntil = 0;
+        const act = sh.querySelector('.lyric-line.active');
+        if (act) act.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    };
+    document.getElementById('ql-u-tr').onclick = async (e) => {
+      e.stopPropagation();
+      uShowTrans = !uShowTrans;
+      localStorage.setItem('pm_auto_tr', uShowTrans ? '1' : '0');
+      e.currentTarget.classList.toggle('active', uShowTrans);
+      if (uShowTrans && !uTransLines) await runTranslate();
+      renderCleanQl();
+    };
+    document.getElementById('ql-u-lang').onclick = async (e) => {
+      e.stopPropagation();
+      const idx = TRANS_LANGS.indexOf(uTransLang);
+      uTransLang = TRANS_LANGS[(idx + 1) % TRANS_LANGS.length];
+      localStorage.setItem('pm_trans_lang', uTransLang);
+      e.currentTarget.textContent = uTransLang.toUpperCase();
+      const trBtn = document.getElementById('ql-u-tr');
+      if (trBtn) trBtn.textContent = `${isEn ? 'Tr:' : 'Tł:'} ${uTransLang.toUpperCase()}`;
+      uTransLines = null;
+      if (uShowTrans) {
+        await runTranslate();
+        renderCleanQl();
+      } else {
+        window.showToast?.((isEn ? 'Translation language: ' : 'Język tłumaczenia: ') + uTransLang.toUpperCase());
+      }
+    };
+    document.getElementById('ql-u-copy').onclick = async (e) => {
+      e.stopPropagation();
+      const txt = (uLyrics?.plain || []).join('\n');
+      if (txt) try { await navigator.clipboard.writeText(txt); window.showToast?.(isEn ? 'Lyrics copied' : 'Skopiowano tekst'); } catch {}
+    };
+
     let qSy = 0, qSx = 0, qCy = 0, qStart = 0, qTrk = false, qDrag = false, qOnTopArea = false;
     sh.addEventListener('touchstart', (e) => {
       if (uMode !== 'queue' || !sh.classList.contains('open') || e.touches.length !== 1) return;
@@ -3919,17 +4069,17 @@
     document.getElementById('ql-save-btn').onclick = async () => {
       if (!state.queue.length) return;
       await fetch('/api/queue/save', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ tracks: state.queue }) }).catch(() => {});
-      showToast('Zapisano kolejkę');
+      showToast(isEn ? 'Queue saved' : 'Zapisano kolejkę');
     };
     sh.querySelectorAll('.ql-tab-btn').forEach(b => {
       b.onclick = () => {
         uMode = b.dataset.m;
         if (uMode !== 'lyrics') uHalf = false;
+        if (uMode === 'lyrics') loadCleanLyrics(false);
         renderCleanQl();
       };
     });
 
-    // 2. Płynny gest szuflady WYŁĄCZNIE dla trybu Tekst (bez blokowania scrolla tekstu i kolejki!)
     const grip = document.getElementById('ql-drawer-grip');
     let sy = 0, cy = 0, startTime = 0, trk = false, moved = false, dragOnGrip = false, startYOffset = 0;
 
@@ -4008,17 +4158,33 @@
     if (!force && uTrackId === tr.id && uLyrics) return;
     uTrackId = tr.id;
     uLyrics = null;
+    uTransLines = null;
     uLastActive = -99;
+    window.__pmCurrentLyrics = { id: tr.id, lines: [], synced: false };
+    window.dispatchEvent(new CustomEvent('pm-lyrics-ready'));
     const mySeq = ++uFetchSeq;
     if (uMode === 'lyrics') renderCleanQl();
     try {
-      const r = await fetch(`/api/lyrics?artist=${encodeURIComponent(tr.artist)}&title=${encodeURIComponent(tr.title)}&video_id=${encodeURIComponent(tr.id)}`);
+      const r = await fetch(`/api/lyrics?artist=${encodeURIComponent(tr.artist || '')}&title=${encodeURIComponent(tr.title || '')}&video_id=${encodeURIComponent(tr.id || '')}`);
       if (r.ok && mySeq === uFetchSeq) {
         uLyrics = await r.json();
+        const lines = uLyrics?.synced?.length ? uLyrics.synced : (uLyrics?.plain || []).map(t => ({ time: -1, text: t }));
+        window.__pmCurrentLyrics = { id: tr.id, lines, synced: Boolean(uLyrics?.synced?.length) };
+        window.dispatchEvent(new CustomEvent('pm-lyrics-ready'));
+        if (uShowTrans && uLyrics?.plain?.length) {
+          try {
+            const trRes = await fetch('/api/translate', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ lines: uLyrics.plain, target: uTransLang })
+            });
+            if (trRes.ok && mySeq === uFetchSeq) { const d = await trRes.json(); uTransLines = d.translated || null; }
+          } catch {}
+        }
       }
     } catch {}
     if (mySeq === uFetchSeq && uMode === 'lyrics') renderCleanQl();
   }
+  window.__loadCleanLyricsForNp = () => loadCleanLyrics(false);
 
   function renderCleanQl() {
     const sh = document.getElementById('ql-sheet');
@@ -4026,19 +4192,26 @@
     const tr = state.queue?.[state.currentIndex];
     if (tr) {
       const pu = window.getProxyThumb ? window.getProxyThumb(tr) : (tr.fallbackThumb || tr.thumb || '/icon-192.png');
-      document.getElementById('ql-cover').src = pu;
-      document.getElementById('ql-title').textContent = tr.title || '';
-      document.getElementById('ql-artist').textContent = tr.artist || '';
+      const cov = document.getElementById('ql-cover');
+      const tit = document.getElementById('ql-title');
+      const art = document.getElementById('ql-artist');
+      if (cov && cov.getAttribute('src') !== pu) cov.src = pu;
+      if (tit && tit.textContent !== (tr.title || '')) tit.textContent = tr.title || '';
+      if (art && art.textContent !== (tr.artist || '')) art.textContent = tr.artist || '';
     }
-    document.getElementById('ql-play-ico').innerHTML = state.isPlaying
+    const ico = document.getElementById('ql-play-ico');
+    const wantSvg = state.isPlaying
       ? '<path d="M6 19h4V5H6v14zm8-14v14h4V5h-4z"/>' : '<path d="M8 5v14l11-7z"/>';
+    if (ico && ico.innerHTML !== wantSvg) ico.innerHTML = wantSvg;
 
     sh.classList.toggle('mode-queue', uMode === 'queue');
     sh.classList.toggle('lyr-half', uMode === 'lyrics' && uHalf);
     sh.querySelectorAll('.ql-tab-btn').forEach(b => b.classList.toggle('active', b.dataset.m === uMode));
     document.getElementById('ql-save-btn').style.display = uMode === 'queue' ? 'inline-flex' : 'none';
+    applyPaletteToDrawer();
 
     const body = document.getElementById('ql-body');
+    const isEn = window.__getLang?.() === 'en';
     if (uMode === 'queue') {
       const curIdx = Math.max(0, state.currentIndex);
       const historyPart = state.queue.slice(0, curIdx + 1);
@@ -4076,11 +4249,11 @@
                   <button class="mini-btn ios27-pill q-dn" data-idx="${rIdx}" style="padding:5px 8px">↓</button>
                 </div>
               </div>`;
-          }).join('') || `<div style="font-size:13px;color:var(--ios27-text-secondary);padding:12px">${window.__t?.('Brak następnych utworów w kolejce.', 'No upcoming tracks in queue.') || 'Brak następnych utworów w kolejce.'}</div>`}
+          }).join('') || `<div style="font-size:13px;color:var(--ios27-text-secondary);padding:12px">${isEn ? 'No upcoming tracks in queue.' : 'Brak następnych utworów w kolejce.'}</div>`}
         </div>`;
 
       body.querySelectorAll('[data-qplay]').forEach(row => {
-        row.onclick = (e) => { if (!e.target.closest('.q-reorder-btns')) playQueueIndex(Number(row.dataset.qplay)); };
+        row.onclick = (e) => { if (!e.target.closest('.q-reorder-btns')) (window.playQueueIndex || playQueueIndex)(Number(row.dataset.qplay)); };
       });
       body.querySelectorAll('.q-up').forEach(b => {
         b.onclick = (e) => { e.stopPropagation(); const i = Number(b.dataset.idx); if (i > state.currentIndex + 1) { [state.queue[i-1], state.queue[i]] = [state.queue[i], state.queue[i-1]]; renderCleanQl(); } };
@@ -4090,26 +4263,32 @@
       });
     } else {
       if (!uLyrics) {
-        body.innerHTML = `<div style="padding:40px 12px;text-align:center;color:var(--ios27-text-secondary)">${window.__t?.('Szukam tekstu dla:', 'Searching lyrics for:') || 'Szukam tekstu dla:'} ${escapeHtml(tr?.title || '')}...</div>`;
+        body.innerHTML = `<div style="padding:48px 12px;text-align:center;color:var(--ios27-text-secondary)">${isEn ? 'Searching lyrics for:' : 'Szukam tekstu dla:'} ${escapeHtml(tr?.title || '')}...</div>`;
         return;
       }
       if (!uLyrics.plain?.length) {
-        body.innerHTML = `<div style="padding:40px 12px;text-align:center;color:var(--ios27-text-secondary)">${window.__t?.('Brak tekstu dla:', 'No lyrics found for:') || 'Brak tekstu dla:'} ${escapeHtml(tr?.title || '')}</div>`;
+        body.innerHTML = `<div style="padding:48px 12px;text-align:center;color:var(--ios27-text-secondary)">${isEn ? 'No lyrics found for:' : 'Brak tekstu dla:'} ${escapeHtml(tr?.title || '')}</div>`;
         return;
       }
       const lines = uLyrics.synced?.length ? uLyrics.synced : uLyrics.plain.map(t => ({ time: -1, text: t }));
       body.innerHTML = `
+        <div style="font-size:11px;color:rgba(255,255,255,0.45);padding:10px 14px 0">${uLyrics.synced?.length ? 'Sync · ' : ''}${escapeHtml(uLyrics.source || '')}</div>
         <div class="lyrics-scroll" id="lyrics-scroll-box">
           ${lines.map((ln, i) => `
             <div class="lyric-line" data-ltime="${ln.time}" data-lidx="${i}">
               <div>${escapeHtml(ln.text)}</div>
+              ${uShowTrans && uTransLines?.[i] ? `<div class="lyric-tr">${escapeHtml(uTransLines[i])}</div>` : ''}
             </div>`).join('')}
         </div>`;
       uLastActive = -99;
       body.querySelectorAll('.lyric-line').forEach(el => {
         el.onclick = () => {
           const t = Number(el.dataset.ltime);
-          if (t >= 0 && typeof ytReady !== 'undefined' && ytReady && ytPlayer?.seekTo) ytPlayer.seekTo(t, true);
+          if (t >= 0) {
+            window.__lyrHoldUntil = 0;
+            if (typeof window.seekToSec === 'function') window.seekToSec(t);
+            else if (typeof ytReady !== 'undefined' && ytReady && ytPlayer?.seekTo) ytPlayer.seekTo(t, true);
+          }
         };
       });
     }
@@ -4147,37 +4326,34 @@
   };
 
   setInterval(() => {
-    const sh = document.getElementById('ql-sheet');
-    if (!sh || !sh.classList.contains('open')) return;
     const tr = state.queue?.[state.currentIndex];
     const curId = tr?.id || '';
-
     if (curId && curId !== uTrackId) {
-      if (uMode === 'lyrics') loadCleanLyrics(true);
-      else { uTrackId = curId; renderCleanQl(); }
-      return;
+      loadCleanLyrics(true);
     }
 
+    const sh = document.getElementById('ql-sheet');
+    if (!sh || !sh.classList.contains('open')) return;
     if (uMode !== 'lyrics') return;
+
     const box = document.getElementById('lyrics-scroll-box');
     if (!box) return;
     const els = Array.from(box.querySelectorAll('.lyric-line'));
     if (!els.length) return;
 
-    let pos = 0, dur = 180;
-    if (tr?.audioUrl) {
-      const na = document.querySelector('audio');
-      pos = na?.currentTime || 0; dur = na?.duration || 180;
-    } else if (typeof ytPlayer !== 'undefined' && ytPlayer?.getCurrentTime) {
-      pos = ytPlayer.getCurrentTime() || 0; dur = ytPlayer.getDuration() || 180;
-    }
+    const nudgeSec = getLyricsNudgeMs() / 1000;
+    const basePos = typeof window.__pmSyncedTimeSec === 'function'
+      ? window.__pmSyncedTimeSec()
+      : (typeof window.__pmRealTimeSec === 'function' ? window.__pmRealTimeSec() : 0);
+    const pos = Math.max(0, basePos + nudgeSec);
+    const dur = typeof window.__pmRealDurSec === 'function' ? (window.__pmRealDurSec() || 180) : 180;
 
     const hasExact = Number(els[0].dataset.ltime) >= 0;
     let activeIdx = -1;
     if (hasExact) {
       for (let i = 0; i < els.length; i++) {
         const t = Number(els[i].dataset.ltime);
-        if (t >= 0 && pos >= t - 0.35) activeIdx = i;
+        if (t >= 0 && pos >= t - 0.14) activeIdx = i;
         else if (t >= 0) break;
       }
     } else if (dur > 10 && pos > 0.2) {
@@ -4192,12 +4368,11 @@
       els[i].classList.toggle('active', i === activeIdx);
       els[i].classList.toggle('past', activeIdx >= 0 && i < activeIdx);
     }
-    if (uAutoScroll && activeIdx >= 0 && els[activeIdx]) {
+    if (uAutoScroll && activeIdx >= 0 && els[activeIdx] && Date.now() >= (window.__lyrHoldUntil || 0)) {
       els[activeIdx].scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, 250);
+  }, 160);
 })();
-
 
 
 // --- PHASE14_PLAYLIST_CREATOR_AND_LIVE_SYNC ---

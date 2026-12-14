@@ -375,7 +375,10 @@ public class AudioAnalyzer {
                                 frameMs.add(Math.max(0L, tMs));
 
                                 for (int b = 0; b < 16; b++) {
-                                    double v = Math.min(1.0, Math.log1p(bE[b] * 55.0) / 3.2);
+                                    double normE = bE[b] / (double) nFft;
+                                    double rms = Math.sqrt(Math.max(0.0, normE));
+                                    double tilt = 1.0 + b * 0.14;
+                                    double v = Math.min(1.0, Math.log1p(rms * 18.0 * tilt) / 1.9);
                                     if (v > accSpec[b]) accSpec[b] = v;
                                 }
                                 if (tMs - lastSpecSavedMs >= stepMs) {

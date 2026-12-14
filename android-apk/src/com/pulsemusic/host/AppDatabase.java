@@ -31,7 +31,8 @@ public class AppDatabase extends SQLiteOpenHelper {
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS track_crowd_tags (video_id TEXT PRIMARY KEY, tags TEXT DEFAULT '', similar_artists TEXT DEFAULT '', ts INTEGER NOT NULL)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS custom_playlists (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, privacy TEXT DEFAULT 'private', yt_id TEXT, tracks_json TEXT NOT NULL, ts INTEGER NOT NULL)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS artist_coplay (artist_a TEXT NOT NULL, artist_b TEXT NOT NULL, weight REAL DEFAULT 1.0, ts INTEGER NOT NULL, PRIMARY KEY (artist_a, artist_b))");
-        getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS track_beats_cache (video_id TEXT PRIMARY KEY, bpm REAL, duration_ms INTEGER, beats_json TEXT, spec_b64 TEXT, step_ms INTEGER, ts INTEGER)");
+        getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS track_beats_cache (video_id TEXT PRIMARY KEY, bpm REAL, duration_ms INTEGER, beats_json TEXT, spec_b64 TEXT, step_ms INTEGER, ts INTEGER, ver INTEGER DEFAULT 2)");
+        try { getWritableDatabase().execSQL("ALTER TABLE track_beats_cache ADD COLUMN ver INTEGER DEFAULT 1"); } catch (Throwable ignored) {}
         try { getWritableDatabase().execSQL("ALTER TABLE events ADD COLUMN rating INTEGER DEFAULT 0"); } catch (Throwable ignored) {}
         try { getWritableDatabase().execSQL("ALTER TABLE tracks_cache ADD COLUMN user_rating INTEGER DEFAULT 0"); } catch (Throwable ignored) {}
         try { getWritableDatabase().execSQL("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''"); } catch (Throwable ignored) {}
@@ -966,7 +967,7 @@ public class AppDatabase extends SQLiteOpenHelper {
     public synchronized JSONObject getTrackBeatsCache(String vid) {
         if (vid == null || vid.isEmpty()) return null;
         try {
-            Cursor c = getReadableDatabase().rawQuery("SELECT bpm, duration_ms, beats_json, spec_b64, step_ms FROM track_beats_cache WHERE video_id = ?", new String[]{vid});
+            Cursor c = getReadableDatabase().rawQuery("SELECT bpm, duration_ms, beats_json, spec_b64, step_ms FROM track_beats_cache WHERE video_id = ? AND COALESCE(ver, 1) >= 2", new String[]{vid});
             if (c.moveToFirst()) {
                 JSONObject o = new JSONObject()
                     .put("id", vid)
@@ -993,6 +994,7 @@ public class AppDatabase extends SQLiteOpenHelper {
             cv.put("beats_json", o.optJSONArray("beats").toString());
             cv.put("spec_b64", o.optString("spec_b64", ""));
             cv.put("step_ms", o.optInt("step_ms", 45));
+            cv.put("ver", 2);
             cv.put("ts", System.currentTimeMillis() / 1000L);
             getWritableDatabase().insertWithOnConflict("track_beats_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
         } catch (Throwable ignored) {}
