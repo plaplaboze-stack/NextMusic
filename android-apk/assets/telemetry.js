@@ -187,7 +187,7 @@
       } else {
         const existing = new Set(state.queue.map(q => q.id));
         const fresh = recs.filter(r => !existing.has(r.id));
-        state.queue.push(...(fresh.length ? fresh : recs));
+        state.queue = [...state.queue, ...(fresh.length ? fresh : recs)];
       }
 
       if (skipTrigger !== 'skip_early') {
@@ -195,6 +195,7 @@
       }
       render();
       window.dispatchEvent(new Event('pm-queue-updated'));
+      window.dispatchEvent(new CustomEvent('pm-np-sync'));
       return true;
     } catch {
       return false;
@@ -5003,6 +5004,7 @@
       closeTrackSheet();
       if (window.state?.view === 'ai-queue') window.render?.();
       window.dispatchEvent(new Event('pm-queue-updated'));
+      window.dispatchEvent(new CustomEvent('pm-np-sync'));
     };
 
     document.getElementById('pm-ts-save-pl').onclick = () => {
@@ -5302,6 +5304,7 @@ window.addEventListener('pm-lang-changed', () => {
       window.__pmNativeState.playing = true;
       window.__pmNativeState.posSec = 0;
       window.__pmNativeState.syncedAtMs = performance.now();
+      window.__pmNativeState.syncedAtMs = performance.now();
       window.__pmNativeState.durSec = 0;
       window.__pmNativeState.vid = tr.id;
 
@@ -5417,6 +5420,7 @@ window.addEventListener('pm-lang-changed', () => {
       const ns = window.__pmNativeState;
       ns.playing = Boolean(d.playing);
       ns.posSec = (d.pos_ms || 0) / 1000.0;
+      ns.syncedAtMs = performance.now();
       ns.syncedAtMs = performance.now();
       ns.durSec = (d.dur_ms || 0) / 1000.0;
       ns.hasVis = Boolean(d.has_vis);

@@ -265,8 +265,9 @@ public class LocalServer {
                 if (idx >= 0) srcFile = new File(URLDecoder.decode(localUrl.substring(idx + 5), "UTF-8"));
             }
             if ((srcFile == null || !srcFile.exists()) && !vid.isEmpty() && !vid.startsWith("local_")) {
-                File cf = new File(ctx.getCacheDir(), "yt_" + vid.replaceAll("[^a-zA-Z0-9_-]", "") + ".audio");
-                File df = new File(ctx.getCacheDir(), "yt_" + vid.replaceAll("[^a-zA-Z0-9_-]", "") + ".done");
+                String cleanId = vid.replaceAll("[^a-zA-Z0-9_-]", "");
+                File cf = new File(ctx.getCacheDir(), "yt_" + cleanId + ".audio");
+                File df = new File(ctx.getCacheDir(), "yt_" + cleanId + ".done");
                 if (df.exists() && cf.exists() && cf.length() > 16384) {
                     srcFile = cf;
                 } else {
@@ -279,10 +280,10 @@ public class LocalServer {
                     }
                     if (dlUrl != null) {
                         tempFile = new File(ctx.getCacheDir(), "beats_tmp_" + System.nanoTime() + ".audio");
-                        HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
-                        c.setConnectTimeout(8000); c.setReadTimeout(20000);
+                        HttpURLConnection c = (HttpURLConnection) new URL(dlUrl).openConnection();
                         c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("User-Agent", si.userAgent);
+                        c.setConnectTimeout(8000); c.setReadTimeout(20000);
+                        c.setRequestProperty("User-Agent", dlUa);
                         if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
                             InputStream is = c.getInputStream(); FileOutputStream fos = new FileOutputStream(tempFile);
                             byte[] buf = new byte[16384]; int r; long tot = 0;
