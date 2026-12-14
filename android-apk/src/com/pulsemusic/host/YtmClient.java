@@ -61,6 +61,7 @@ public class YtmClient {
             try {
                 HttpURLConnection c = (HttpURLConnection) new URL(url).openConnection();
                 c.setConnectTimeout(5000); c.setReadTimeout(6000);
+                c.setInstanceFollowRedirects(true);
                 c.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14) AppleWebKit/537.36 Chrome/126.0");
                 if (c.getResponseCode() == 200) {
                     InputStream is = c.getInputStream(); ByteArrayOutputStream bos = new ByteArrayOutputStream();
@@ -687,10 +688,9 @@ public class YtmClient {
         if (cached != null && (System.currentTimeMillis() - cached.fetchedAt) < 5400_000L) return cached;
 
         String[][] clients = {
+            {"IOS_PRODUCER", "0.147.945", "Apple", "iPhone16,2", "iPhone", "18.3.2.22D82", "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", "0", "92"},
             {"IOS", "20.10.4", "Apple", "iPhone16,2", "iOS", "18.3.1", "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X)", "0", "5"},
-            {"ANDROID", "20.10.38", "Google", "Pixel 8", "Android", "14", "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip", "34", "3"},
-            {"VISIONOS", "1.02", "Apple", "RealityDevice14,1", "visionOS", "26.0", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", "0", "101"},
-            {"ANDROID_VR", "1.71.26", "Oculus", "Quest 3", "Android", "12L", "com.google.android.apps.youtube.vr.oculus/1.71.26 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "32", "28"}
+            {"ANDROID", "20.10.38", "Google", "Pixel 8", "Android", "14", "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip", "34", "3"}
         };
 
         for (String[] cl : clients) {
