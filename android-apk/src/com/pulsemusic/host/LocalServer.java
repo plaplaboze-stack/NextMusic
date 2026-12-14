@@ -165,93 +165,95 @@ public class LocalServer {
 
 
 
-    private final Set<String> activeAudioDownloads = Collections.synchronizedSet(new HashSet<>());
+    private final Map<String, Object> audioFileLocks = new HashMap<>();
 
-    private void triggerBackgroundAudioCache(final String vid, final YtmClient.StreamInfo si) {
-        if (si == null || si.contentLength <= 0 || si.contentLength > 35_000_000L) return;
-        final File doneFile = new File(ctx.getCacheDir(), "yt_" + vid + ".done");
-        final File audioFile = new File(ctx.getCacheDir(), "yt_" + vid + ".audio");
-        if (doneFile.exists() && audioFile.exists()) return;
-        if (!activeAudioDownloads.add(vid)) return;
-        pool.submit(() -> {
+    private Object getAudioLock(String vid) {
+        synchronized (audioFileLocks) {
+            Object lk = audioFileLocks.get(vid);
+            if (lk == null) { lk = new Object(); audioFileLocks.put(vid, lk); }
+            return lk;
+        }
+    }
+
+    private File ensureYtAudioCached(String rawVid) {
+        String vid = rawVid == null ? "" : rawVid.replaceAll("[^a-zA-Z0-9_-]", "");
+        if (vid.isEmpty()) return null;
+        File doneFile = new File(ctx.getCacheDir(), "yt_" + vid + ".done");
+        File cacheFile = new File(ctx.getCacheDir(), "yt_" + vid + ".audio");
+        if (doneFile.exists() && cacheFile.exists() && cacheFile.length() > 16384) return cacheFile;
+
+        synchronized (getAudioLock(vid)) {
+            if (doneFile.exists() && cacheFile.exists() && cacheFile.length() > 16384) return cacheFile;
+            YtmClient.StreamInfo si = YtmClient.resolveAudioStream(vid);
+            if (si == null || si.url == null) return null;
+
             File tmp = new File(ctx.getCacheDir(), "yt_" + vid + ".tmp");
-            try {
-                HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
-                c.setConnectTimeout(8000); c.setReadTimeout(20000);
-                c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("User-Agent", si.userAgent);
-                if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
-                    InputStream is = c.getInputStream();
+            for (int attempt = 0; attempt < 2; attempt++) {
+                try {
                     FileOutputStream fos = new FileOutputStream(tmp);
-                    byte[] buf = new byte[16384]; int r; long tot = 0;
-                    while ((r = is.read(buf)) != -1) { fos.write(buf, 0, r); tot += r; }
-                    fos.close(); is.close();
-                    if (tot > 16384) {
-                        if (audioFile.exists()) audioFile.delete();
-                        tmp.renameTo(audioFile);
-                        new FileOutputStream(doneFile).close();
+                    long offset = 0L;
+                    long totalKnown = si.contentLength;
+                    long chunk = 1048576L;
+                    boolean ok = true;
+                    while (offset < 35_000_000L) {
+                        long end = totalKnown > 0 ? Math.min(totalKnown - 1, offset + chunk - 1) : (offset + chunk - 1);
+                        HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
+                        c.setInstanceFollowRedirects(true);
+                        c.setConnectTimeout(8000); c.setReadTimeout(15000);
+                        c.setRequestProperty("User-Agent", si.userAgent);
+                        c.setRequestProperty("Range", "bytes=" + offset + "-" + end);
+                        int code = c.getResponseCode();
+                        if (code == 403 || code == 410) {
+                            ok = false; break;
+                        }
+                        if (code != 200 && code != 206) {
+                            if (offset > 0 && code == 416) break;
+                            ok = false; break;
+                        }
+                        String cr = c.getHeaderField("Content-Range");
+                        if (cr != null && cr.contains("/")) {
+                            try {
+                                String totStr = cr.substring(cr.indexOf('/') + 1).trim();
+                                if (!"*".equals(totStr)) totalKnown = Long.parseLong(totStr);
+                            } catch (Throwable ignored) {}
+                        }
+                        InputStream is = c.getInputStream();
+                        byte[] buf = new byte[16384]; int r; long got = 0;
+                        while ((r = is.read(buf)) != -1) { fos.write(buf, 0, r); got += r; }
+                        is.close();
+                        offset += got;
+                        if (got == 0) break;
+                        if (totalKnown > 0 && offset >= totalKnown) break;
+                        if (code == 200) break;
                     }
+                    fos.close();
+                    if (ok && tmp.length() > 16384) {
+                        if (cacheFile.exists()) cacheFile.delete();
+                        tmp.renameTo(cacheFile);
+                        new FileOutputStream(doneFile).close();
+                        return cacheFile;
+                    }
+                    if (tmp.exists()) tmp.delete();
+                    if (attempt == 0) {
+                        YtmClient.invalidateStreamCache(vid);
+                        si = YtmClient.resolveAudioStream(vid);
+                        if (si == null || si.url == null) break;
+                    }
+                } catch (Throwable e) {
+                    if (tmp.exists()) tmp.delete();
                 }
-            } catch (Throwable ignored) {
-                if (tmp.exists()) tmp.delete();
-            } finally {
-                activeAudioDownloads.remove(vid);
             }
-        });
+        }
+        return null;
     }
 
     private void serveYtAudioStream(OutputStream os, String rawVid, String rangeHdr) throws IOException {
-        String vid = rawVid == null ? "" : rawVid.replaceAll("[^a-zA-Z0-9_-]", "");
-        if (vid.isEmpty()) { sendBytes(os, 404, "text/plain", "bad_id".getBytes("UTF-8")); return; }
-        File doneFile = new File(ctx.getCacheDir(), "yt_" + vid + ".done");
-        File cacheFile = new File(ctx.getCacheDir(), "yt_" + vid + ".audio");
-        if (doneFile.exists() && cacheFile.exists() && cacheFile.length() > 16384) {
-            serveLocalAudioFile(os, cacheFile.getAbsolutePath(), rangeHdr);
+        File cf = ensureYtAudioCached(rawVid);
+        if (cf != null && cf.exists() && cf.length() > 16384) {
+            serveLocalAudioFile(os, cf.getAbsolutePath(), rangeHdr);
             return;
         }
-        YtmClient.StreamInfo si = YtmClient.resolveAudioStream(vid);
-        if (si == null || si.url == null) {
-            sendBytes(os, 404, "text/plain", "no_stream".getBytes("UTF-8"));
-            return;
-        }
-        triggerBackgroundAudioCache(vid, si);
-
-        for (int attempt = 0; attempt < 2; attempt++) {
-            HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
-            c.setConnectTimeout(8000); c.setReadTimeout(25000);
-            c.setInstanceFollowRedirects(true);
-            c.setRequestProperty("User-Agent", si.userAgent);
-            if (rangeHdr != null && !rangeHdr.isEmpty()) c.setRequestProperty("Range", rangeHdr);
-            int code = c.getResponseCode();
-            if ((code == 403 || code == 410) && attempt == 0) {
-                YtmClient.invalidateStreamCache(vid);
-                si = YtmClient.resolveAudioStream(vid);
-                if (si == null) break;
-                continue;
-            }
-            if (code != 200 && code != 206) {
-                sendBytes(os, 502, "text/plain", ("yt_" + code).getBytes("UTF-8"));
-                return;
-            }
-            String ct = c.getContentType();
-            if (ct == null || ct.isEmpty()) ct = si.mimeType;
-            String cr = c.getHeaderField("Content-Range");
-            long cl = c.getContentLengthLong();
-            StringBuilder hdr = new StringBuilder();
-            hdr.append("HTTP/1.1 ").append(code == 206 ? "206 Partial Content" : "200 OK").append("\r\n");
-            hdr.append("Content-Type: ").append(ct).append("\r\n");
-            hdr.append("Accept-Ranges: bytes\r\n");
-            if (cr != null && !cr.isEmpty()) hdr.append("Content-Range: ").append(cr).append("\r\n");
-            if (cl > 0) hdr.append("Content-Length: ").append(cl).append("\r\n");
-            hdr.append("Connection: close\r\n\r\n");
-            os.write(hdr.toString().getBytes("US-ASCII"));
-            InputStream is = c.getInputStream();
-            byte[] buf = new byte[16384]; int r;
-            while ((r = is.read(buf)) != -1) { os.write(buf, 0, r); }
-            is.close(); os.flush();
-            return;
-        }
-        sendBytes(os, 404, "text/plain", "stream_err".getBytes("UTF-8"));
+        sendBytes(os, 404, "text/plain", "no_stream".getBytes("UTF-8"));
     }
 
     private JSONObject getTrackBeatsPayload(String vid, String artist, String title, String localUrl) {
@@ -265,29 +267,17 @@ public class LocalServer {
                 if (idx >= 0) srcFile = new File(URLDecoder.decode(localUrl.substring(idx + 5), "UTF-8"));
             }
             if ((srcFile == null || !srcFile.exists()) && !vid.isEmpty() && !vid.startsWith("local_")) {
-                String cleanId = vid.replaceAll("[^a-zA-Z0-9_-]", "");
-                File cf = new File(ctx.getCacheDir(), "yt_" + cleanId + ".audio");
-                File df = new File(ctx.getCacheDir(), "yt_" + cleanId + ".done");
-                if (df.exists() && cf.exists() && cf.length() > 16384) {
-                    srcFile = cf;
-                } else {
-                    YtmClient.StreamInfo si = YtmClient.resolveAudioStream(vid);
-                    String dlUrl = (si != null && si.url != null) ? si.url : null;
-                    String dlUa = (si != null && si.userAgent != null) ? si.userAgent : "Mozilla/5.0";
-                    if (dlUrl == null) {
-                        String[] pv = AudioAnalyzer.findPreview(artist, title);
-                        if (pv != null) dlUrl = pv[0];
-                    }
-                    if (dlUrl != null) {
+                srcFile = ensureYtAudioCached(vid);
+                if (srcFile == null) {
+                    String[] pv = AudioAnalyzer.findPreview(artist, title);
+                    if (pv != null) {
                         tempFile = new File(ctx.getCacheDir(), "beats_tmp_" + System.nanoTime() + ".audio");
-                        HttpURLConnection c = (HttpURLConnection) new URL(dlUrl).openConnection();
-                        c.setInstanceFollowRedirects(true);
-                        c.setConnectTimeout(8000); c.setReadTimeout(20000);
-                        c.setRequestProperty("User-Agent", dlUa);
-                        if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
+                        HttpURLConnection c = (HttpURLConnection) new URL(pv[0]).openConnection();
+                        c.setInstanceFollowRedirects(true); c.setConnectTimeout(8000); c.setReadTimeout(15000);
+                        if (c.getResponseCode() == 200) {
                             InputStream is = c.getInputStream(); FileOutputStream fos = new FileOutputStream(tempFile);
-                            byte[] buf = new byte[16384]; int r; long tot = 0;
-                            while ((r = is.read(buf)) != -1 && tot < 25_000_000L) { fos.write(buf, 0, r); tot += r; }
+                            byte[] buf = new byte[16384]; int r;
+                            while ((r = is.read(buf)) != -1) fos.write(buf, 0, r);
                             fos.close(); is.close();
                             srcFile = tempFile;
                         }
@@ -495,7 +485,7 @@ public class LocalServer {
 
     private void serveLocalAudioFile(OutputStream os, String pathStr, String rangeHdr) throws IOException {
         File f = new File(pathStr); if (!f.exists() || !f.isFile()) { sendBytes(os, 404, "text/plain", "404".getBytes("UTF-8")); return; }
-        String n = f.getName().toLowerCase(), mime = n.endsWith(".flac") ? "audio/flac" : (n.endsWith(".m4a") ? "audio/mp4" : (n.endsWith(".ogg") ? "audio/ogg" : "audio/mpeg"));
+        String n = f.getName().toLowerCase(), mime = n.endsWith(".flac") ? "audio/flac" : ((n.endsWith(".m4a") || n.endsWith(".audio")) ? "audio/mp4" : (n.endsWith(".ogg") ? "audio/ogg" : "audio/mpeg"));
         long size = f.length(), start = 0, end = size - 1; boolean partial = false;
         if (rangeHdr != null && rangeHdr.startsWith("bytes=")) { partial = true; String[] p = rangeHdr.replace("bytes=", "").split("-"); if (p.length > 0 && !p[0].isEmpty()) start = Long.parseLong(p[0]); if (p.length > 1 && !p[1].isEmpty()) end = Math.min(size - 1, Long.parseLong(p[1])); }
         long len = Math.max(0, end - start + 1);
