@@ -52,6 +52,9 @@ declare global {
     openAudioSyncModal?: () => void;
     __getAudioOffsetMs?: () => number;
     __pmSyncedTimeSec?: () => number;
+    __getLyricsNudgeMs?: () => number;
+    __pmCurrentLyrics?: { id: string; lines: Array<{ time: number; text: string }>; synced: boolean };
+    __pmCoverPalette?: { r1: number; g1: number; b1: number; r2: number; g2: number; b2: number };
     PulseNative?: { getYtCookies?: () => string; openYtMusicLogin?: () => void };
   }
 }
@@ -204,6 +207,7 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
   const smoothRef = useRef<Float32Array>(new Float32Array(28));
   const specCacheRef = useRef<{ b64: string; bytes: Uint8Array | null }>({ b64: '', bytes: null });
   const fftHistRef = useRef<Array<{ t: number; fft16: number[]; bass: number }>>([]);
+  const agcRef = useRef<{ peak: number; floor: number }>({ peak: 0.45, floor: 0.08 });
   const playingRef = useRef<boolean>(playing);
   playingRef.current = playing;
 
@@ -264,9 +268,26 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
           } else if (isPlay) {
             const t = (nowMs - Math.max(0, offsetMs)) * 0.004;
             for (let i = 0; i < 16; i++) {
-              raw16[i] = 0.20 + 0.16 * Math.abs(Math.sin(t + i * 0.55));
+              raw16[i] = 0.22 + 0.20 * Math.abs(Math.sin(t + i * 0.55));
             }
             bassVal = 0.35 + 0.25 * Math.abs(Math.sin(t * 1.4));
+          }
+
+          // Adaptacyjny kontrast (zapobiega pelnemu kolku na glosnych utworach)
+          if (isPlay) {
+            let fMin = 1, fMax = 0;
+            for (let i = 0; i < 16; i++) {
+              if (raw16[i] < fMin) fMin = raw16[i];
+              if (raw16[i] > fMax) fMax = raw16[i];
+            }
+            const agc = agcRef.current;
+            agc.peak = fMax > agc.peak ? (agc.peak * 0.65 + fMax * 0.35) : Math.max(0.28, agc.peak * 0.988);
+            agc.floor = fMin < agc.floor ? (agc.floor * 0.70 + fMin * 0.30) : (agc.floor * 0.985 + fMin * 0.015);
+            const span = Math.max(0.18, agc.peak - agc.floor * 0.65);
+            for (let i = 0; i < 16; i++) {
+              const norm = Math.max(0, Math.min(1, (raw16[i] - agc.floor * 0.65) / span));
+              raw16[i] = Math.pow(norm, 1.38);
+            }
           }
 
           if (isPlay && Array.isArray(tb?.beats)) {
@@ -286,14 +307,14 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
             const bIdx = Math.floor((i / nBars) * 16);
             const nextIdx = Math.min(15, bIdx + 1);
             const target = isPlay ? (raw16[bIdx] * 0.65 + raw16[nextIdx] * 0.35) : 0.04;
-            const coef = target > smooth[i] ? 0.62 : 0.16;
+            const coef = target > smooth[i] ? 0.58 : 0.17;
             smooth[i] += (target - smooth[i]) * coef;
           }
 
-          const glowR = (W * 0.36) + bassVal * (W * 0.14);
+          const glowR = (W * 0.35) + bassVal * (W * 0.14);
           const grad = ctx.createRadialGradient(cx, cy, 4, cx, cy, glowR);
-          grad.addColorStop(0, `rgba(255, 62, 95, ${(0.28 + bassVal * 0.42).toFixed(2)})`);
-          grad.addColorStop(0.58, `rgba(255, 115, 66, ${(0.12 + bassVal * 0.20).toFixed(2)})`);
+          grad.addColorStop(0, `rgba(255, 62, 95, ${(0.24 + bassVal * 0.40).toFixed(2)})`);
+          grad.addColorStop(0.58, `rgba(255, 115, 66, ${(0.10 + bassVal * 0.18).toFixed(2)})`);
           grad.addColorStop(1, 'rgba(0, 0, 0, 0)');
           ctx.fillStyle = grad;
           ctx.beginPath();
@@ -310,8 +331,8 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
             const x1 = cx + Math.cos(ang) * (innerR + len);
             const y1 = cy + Math.sin(ang) * (innerR + len);
             const hue = 345 + (i / nBars) * 42;
-            ctx.strokeStyle = `hsla(${hue % 360}, 95%, ${60 + smooth[i] * 25}%, ${0.55 + smooth[i] * 0.45})`;
-            ctx.lineWidth = 3.2;
+            ctx.strokeStyle = `hsla(${hue % 360}, 95%, ${58 + smooth[i] * 26}%, ${0.50 + smooth[i] * 0.50})`;
+            ctx.lineWidth = 3.1;
             ctx.lineCap = 'round';
             ctx.beginPath();
             ctx.moveTo(x0, y0);
@@ -331,7 +352,7 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
       type="button"
       onClick={onClick}
       aria-label={playing ? 'Pause' : 'Play'}
-      className="relative w-[74px] h-[74px] rounded-full flex items-center justify-center border border-white/25 bg-zinc-950/70 backdrop-blur-xl shadow-[0_10px_28px_rgba(0,0,0,0.58),inset_0_1px_1px_rgba(255,255,255,0.28)] active:scale-95 transition-transform overflow-hidden"
+      className="relative w-[74px] h-[74px] rounded-full flex items-center justify-center border border-white/25 bg-zinc-950/75 shadow-[0_10px_28px_rgba(0,0,0,0.58),inset_0_1px_1px_rgba(255,255,255,0.28)] active:scale-95 transition-transform overflow-hidden"
     >
       <canvas ref={canvasRef} width={148} height={148} className="absolute inset-0 w-full h-full pointer-events-none" />
       <span className="relative z-10 text-white drop-shadow-[0_2px_6px_rgba(0,0,0,0.8)]">
@@ -504,30 +525,177 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
   );
 });
 
+function extractCoverPalette(imgUrl: string, cb: (pal: { r1: number; g1: number; b1: number; r2: number; g2: number; b2: number }) => void) {
+  if (!imgUrl || imgUrl === '/icon-192.png') {
+    cb({ r1: 58, g1: 24, b1: 42, r2: 24, g2: 46, b2: 72 });
+    return;
+  }
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onload = () => {
+    try {
+      const c = document.createElement('canvas');
+      c.width = 16; c.height = 16;
+      const ctx = c.getContext('2d');
+      if (!ctx) return;
+      ctx.drawImage(img, 0, 0, 16, 16);
+      const data = ctx.getImageData(0, 0, 16, 16).data;
+      const buckets: Array<{ r: number; g: number; b: number; w: number }> = [
+        { r: 0, g: 0, b: 0, w: 0 },
+        { r: 0, g: 0, b: 0, w: 0 },
+      ];
+      for (let y = 0; y < 16; y++) {
+        for (let x = 0; x < 16; x++) {
+          const i = (y * 16 + x) * 4;
+          const r = data[i], g = data[i + 1], b = data[i + 2];
+          const max = Math.max(r, g, b), min = Math.min(r, g, b);
+          const lum = (max + min) / 510;
+          const sat = max === min ? 0 : (max - min) / (max + min > 255 ? (510 - max - min) : (max + min));
+          const wt = (0.15 + sat * 1.8) * (lum > 0.08 && lum < 0.90 ? 1.0 : 0.25);
+          const bi = y < 8 ? 0 : 1;
+          buckets[bi].r += r * wt;
+          buckets[bi].g += g * wt;
+          buckets[bi].b += b * wt;
+          buckets[bi].w += wt;
+        }
+      }
+      const norm = (bk: { r: number; g: number; b: number; w: number }, fb: [number, number, number]) => {
+        if (bk.w <= 0.1) return fb;
+        let r = Math.round(bk.r / bk.w), g = Math.round(bk.g / bk.w), b = Math.round(bk.b / bk.w);
+        const mx = Math.max(r, g, b, 1);
+        if (mx > 195) { const s = 195 / mx; r = Math.round(r * s); g = Math.round(g * s); b = Math.round(b * s); }
+        if (mx < 55) { const s = 68 / mx; r = Math.min(200, Math.round(r * s)); g = Math.min(200, Math.round(g * s)); b = Math.min(200, Math.round(b * s)); }
+        return [r, g, b] as [number, number, number];
+      };
+      const [r1, g1, b1] = norm(buckets[0], [64, 28, 48]);
+      const [r2, g2, b2] = norm(buckets[1], [28, 44, 72]);
+      cb({ r1, g1, b1, r2, g2, b2 });
+    } catch {
+      cb({ r1: 58, g1: 24, b1: 42, r2: 24, g2: 46, b2: 72 });
+    }
+  };
+  img.onerror = () => cb({ r1: 58, g1: 24, b1: 42, r2: 24, g2: 46, b2: 72 });
+  img.src = imgUrl;
+}
+
+const NpLiveLyric = memo(function NpLiveLyric() {
+  const [text, setText] = useState<string>('');
+  useEffect(() => {
+    const update = () => {
+      if (!document.getElementById('np-modal')?.classList.contains('open')) return;
+      const curr = window.state?.queue?.[window.state?.currentIndex];
+      const lyr = window.__pmCurrentLyrics;
+      if (!curr || !lyr || lyr.id !== curr.id || !lyr.synced || !lyr.lines?.length) {
+        setText(prev => (prev === '' ? prev : ''));
+        return;
+      }
+      const nudgeSec = (window.__getLyricsNudgeMs?.() || 0) / 1000;
+      const pos = Math.max(0, (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) + nudgeSec);
+      let nextTxt = '';
+      for (let i = 0; i < lyr.lines.length; i++) {
+        const t = Number(lyr.lines[i].time);
+        if (t >= 0 && pos >= t - 0.14) nextTxt = lyr.lines[i].text || '';
+        else if (t >= 0) break;
+      }
+      setText(prev => (prev === nextTxt ? prev : nextTxt));
+    };
+    update();
+    window.addEventListener('pm-lyrics-ready', update);
+    const t = setInterval(update, 180);
+    return () => { clearInterval(t); window.removeEventListener('pm-lyrics-ready', update); };
+  }, []);
+
+  if (!text) return null;
+  return (
+    <button
+      type="button"
+      onClick={() => window.openQlSheet?.('lyrics')}
+      className="w-full text-center px-3 py-1 my-0.5 rounded-full bg-white/10 border border-white/15 text-[12.5px] font-semibold text-white/95 truncate active:scale-98 transition-transform"
+    >
+      ♪ {text}
+    </button>
+  );
+});
+
+const NpProgressBar = memo(function NpProgressBar() {
+  const [time, setTime] = useState<{ pos: number; dur: number }>({
+    pos: window.__pmRealTimeSec?.() || 0,
+    dur: window.__pmRealDurSec?.() || 0,
+  });
+  const seekingRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const t = setInterval(() => {
+      if (!document.getElementById('np-modal')?.classList.contains('open') || seekingRef.current) return;
+      const pos = Math.floor(window.__pmRealTimeSec?.() || 0);
+      const dur = Math.floor(window.__pmRealDurSec?.() || 0);
+      setTime(prev => (prev.pos === pos && prev.dur === dur ? prev : { pos, dur }));
+    }, 320);
+    return () => clearInterval(t);
+  }, []);
+
+  const pct = time.dur > 0 ? Math.min(100, Math.max(0, (time.pos / time.dur) * 100)) : 0;
+  return (
+    <div
+      className="mt-1.5 px-1"
+      data-np-slider="1"
+      onTouchStart={(e) => e.stopPropagation()}
+      onPointerDown={(e) => { e.stopPropagation(); seekingRef.current = true; }}
+      onPointerUp={() => { seekingRef.current = false; }}
+      onTouchEnd={() => { seekingRef.current = false; }}
+    >
+      <div className="flex justify-between text-[11px] font-medium text-white/55 mb-1 tabular-nums">
+        <span id="np-curr">{fmtSec(time.pos)}</span>
+        <span id="np-total">{fmtSec(time.dur)}</span>
+      </div>
+      <RangeSlider
+        min={0}
+        max={100}
+        step={1}
+        value={Math.round(pct)}
+        label=""
+        showValue={false}
+        theme="dark"
+        color="#ffffff"
+        size="sm"
+        onChange={(v: number) => {
+          if (time.dur > 0) {
+            const ns = (v / 100) * time.dur;
+            setTime(prev => ({ ...prev, pos: Math.floor(ns) }));
+            window.seekToSec?.(ns);
+          }
+        }}
+      />
+    </div>
+  );
+});
+
 const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) {
   const isEn = lang === 'en';
   const [snap, setSnap] = useState(() => ({
-    queue: window.state?.queue || [],
+    queue: [...(window.state?.queue || [])],
+    qSig: (window.state?.queue || []).map((t: any) => t?.id || '').join('|'),
     idx: window.state?.currentIndex ?? -1,
     playing: Boolean(window.state?.isPlaying),
     shuffle: Boolean(window.state?.shuffle),
     repeat: Boolean(window.state?.repeat),
-    pos: window.__pmRealTimeSec?.() || 0,
-    dur: window.__pmRealDurSec?.() || 0,
   }));
   const [ratings, setRatings] = useState<Record<string, number>>({});
-  const seekingRef = useRef<boolean>(false);
+  const lastPaletteSrcRef = useRef<string>('');
 
   const syncNow = useCallback(() => {
-    setSnap(prev => ({
-      queue: [...(window.state?.queue || [])],
-      idx: window.state?.currentIndex ?? -1,
-      playing: Boolean(window.state?.isPlaying),
-      shuffle: Boolean(window.state?.shuffle),
-      repeat: Boolean(window.state?.repeat),
-      pos: seekingRef.current ? prev.pos : (window.__pmRealTimeSec?.() || 0),
-      dur: window.__pmRealDurSec?.() || 0,
-    }));
+    const q = window.state?.queue || [];
+    const qSig = q.map((t: any) => t?.id || '').join('|');
+    const idx = window.state?.currentIndex ?? -1;
+    const playing = Boolean(window.state?.isPlaying);
+    const shuffle = Boolean(window.state?.shuffle);
+    const repeat = Boolean(window.state?.repeat);
+    setSnap(prev => {
+      if (prev.qSig === qSig && prev.idx === idx && prev.playing === playing && prev.shuffle === shuffle && prev.repeat === repeat) {
+        return prev;
+      }
+      return { queue: [...q], qSig, idx, playing, shuffle, repeat };
+    });
   }, []);
 
   useEffect(() => {
@@ -535,16 +703,8 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
     window.addEventListener('pm-queue-updated', syncNow);
     const t = setInterval(() => {
       if (!document.getElementById('np-modal')?.classList.contains('open')) return;
-      setSnap(prev => ({
-        queue: [...(window.state?.queue || prev.queue || [])],
-        idx: window.state?.currentIndex ?? prev.idx,
-        playing: Boolean(window.state?.isPlaying),
-        shuffle: Boolean(window.state?.shuffle),
-        repeat: Boolean(window.state?.repeat),
-        pos: seekingRef.current ? prev.pos : (window.__pmRealTimeSec?.() || 0),
-        dur: window.__pmRealDurSec?.() || 0,
-      }));
-    }, 280);
+      syncNow();
+    }, 350);
 
     const npEl = document.getElementById('np-modal');
     if (npEl && !npEl.dataset.swipeDownBoundV4) {
@@ -610,9 +770,29 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
   }, [syncNow]);
 
   const curr = snap.queue?.[snap.idx] || null;
+  const coverSrc = thumbOf(curr);
+
+  useEffect(() => {
+    if (!curr || coverSrc === lastPaletteSrcRef.current) return;
+    lastPaletteSrcRef.current = coverSrc;
+    extractCoverPalette(coverSrc, (pal) => {
+      window.__pmCoverPalette = pal;
+      window.dispatchEvent(new Event('pm-cover-palette'));
+      const npEl = document.getElementById('np-modal');
+      if (npEl) {
+        npEl.style.setProperty(
+          'background',
+          `radial-gradient(circle at 22% 18%, rgba(${pal.r1}, ${pal.g1}, ${pal.b1}, 0.62), transparent 58%), ` +
+          `radial-gradient(circle at 82% 48%, rgba(${pal.r2}, ${pal.g2}, ${pal.b2}, 0.45), transparent 56%), ` +
+          `linear-gradient(180deg, rgba(${Math.round(pal.r1 * 0.42)}, ${Math.round(pal.g1 * 0.42)}, ${Math.round(pal.b1 * 0.42)}, 0.96) 0%, #07070b 78%)`,
+          'important'
+        );
+      }
+    });
+  }, [curr?.id, coverSrc]);
+
   const vid = curr?.id || '';
   const curRating = vid ? (ratings[vid] || 0) : 0;
-  const pct = snap.dur > 0 ? Math.min(100, Math.max(0, (snap.pos / snap.dur) * 100)) : 0;
 
   const handleContextSkip = async (kind: string) => {
     if (!curr) return;
@@ -655,8 +835,8 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
           title: curr.title || '',
           artist: curr.artist || '',
           thumb: curr.thumb || '',
-          position_sec: snap.pos,
-          duration_sec: snap.dur,
+          position_sec: window.__pmRealTimeSec?.() || 0,
+          duration_sec: window.__pmRealDurSec?.() || 0,
         }),
       });
     } catch {}
@@ -676,24 +856,20 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         <div className="w-9 h-9" />
       </div>
 
-      <QueueCoverCarousel queue={[...(snap.queue || [])]} queueSig={(snap.queue || []).map((t: any) => t?.id || '').join('|')} curIdx={Math.max(0, snap.idx)} onNext={() => window.nextTrack?.()} onPrev={() => window.prevTrack?.()} />
+      <QueueCoverCarousel queue={snap.queue} queueSig={snap.qSig} curIdx={Math.max(0, snap.idx)} onNext={() => window.nextTrack?.()} onPrev={() => window.prevTrack?.()} />
 
-      <div className="px-1 mt-1">
+      <NpLiveLyric />
+
+      <div className="px-1 mt-0.5">
         <div id="np-title" className="text-[20px] font-extrabold text-white truncate">{curr?.title || (isEn ? 'Choose a track' : 'Wybierz utwór')}</div>
         <div id="np-artist" onClick={() => { if (curr?.artist) window.openArtistPanel?.(curr.artist); }} className="text-[14px] text-white/65 truncate mt-0.5 underline decoration-white/25 underline-offset-2 cursor-pointer">
           {curr?.artist || 'NextMusic'}
         </div>
       </div>
 
-      <div className="mt-2 px-1" data-np-slider="1" onTouchStart={(e) => e.stopPropagation()} onPointerDown={(e) => { e.stopPropagation(); seekingRef.current = true; }} onPointerUp={() => { seekingRef.current = false; }} onTouchEnd={() => { seekingRef.current = false; }}>
-        <div className="flex justify-between text-[11px] font-medium text-white/55 mb-1 tabular-nums">
-          <span id="np-curr">{fmtSec(snap.pos)}</span>
-          <span id="np-total">{fmtSec(snap.dur)}</span>
-        </div>
-        <RangeSlider min={0} max={100} step={1} value={Math.round(pct)} label="" showValue={false} theme="dark" color="#ffffff" size="sm" onChange={(v: number) => { if (snap.dur > 0) window.seekToSec?.((v / 100) * snap.dur); }} />
-      </div>
+      <NpProgressBar />
 
-      <div className="flex items-center justify-between w-full max-w-[336px] mx-auto my-2.5">
+      <div className="flex items-center justify-between w-full max-w-[336px] mx-auto my-2">
         <button type="button" onClick={() => { window.toggleShuffle?.(); syncNow(); }} className={`p-2 rounded-full transition-colors ${snap.shuffle ? 'text-rose-400' : 'text-white/60'}`} aria-label="Shuffle">{ShuffleIcon}</button>
         <button type="button" onClick={() => window.prevTrack?.()} className="p-2 text-white active:scale-90 transition-transform" aria-label="Previous">{PrevIcon}</button>
         <PlayVisualizerButton playing={snap.playing} onClick={() => { window.togglePlay?.(); setTimeout(syncNow, 40); }} />
@@ -701,7 +877,7 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         <button type="button" onClick={() => { window.toggleRepeat?.(); syncNow(); }} className={`p-2 rounded-full transition-colors ${snap.repeat ? 'text-rose-400' : 'text-white/60'}`} aria-label="Repeat">{RepeatIcon}</button>
       </div>
 
-      <div className="flex justify-center mt-1.5 mb-3">
+      <div className="flex justify-center mt-1.5 mb-2.5">
         <GlassButtonGroup aria-label="Skip feedback" size="md" material="tinted" className="bg-zinc-900/80 text-white [&_button]:!px-3.5">
           <GlassButtonGroupItem onClick={() => handleContextSkip('skip_heard')}>{isEn ? 'Already know' : 'Już znam'}</GlassButtonGroupItem>
           <GlassButtonGroupSeparator />
@@ -729,11 +905,11 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         </div>
       </div>
 
-      <div className="flex items-center justify-center gap-2.5 w-full max-w-[356px] mx-auto pt-3 pb-1">
-        <GlassButton size="sm" material="clear" className="flex-1 !h-10 !bg-white/10 !border-white/20 !text-white font-semibold" onClick={() => { window.openNowPlaying?.(false); window.openQlSheet?.('queue'); }}>
+      <div className="flex items-center justify-center gap-2.5 w-full max-w-[356px] mx-auto pt-2.5 pb-1">
+        <GlassButton size="sm" material="clear" className="flex-1 !h-10 !bg-white/10 !border-white/20 !text-white font-semibold" onClick={() => window.openQlSheet?.('queue')}>
           {isEn ? 'Queue' : 'Kolejka'}
         </GlassButton>
-        <GlassButton size="sm" material="clear" className="flex-1 !h-10 !bg-white/10 !border-white/20 !text-white font-semibold" onClick={() => { window.openNowPlaying?.(false); window.openQlSheet?.('lyrics'); }}>
+        <GlassButton size="sm" material="clear" className="flex-1 !h-10 !bg-white/10 !border-white/20 !text-white font-semibold" onClick={() => window.openQlSheet?.('lyrics')}>
           {isEn ? 'Lyrics' : 'Tekst'}
         </GlassButton>
         <GlassButton size="sm" material="tinted" className="flex-1 !h-10 !bg-rose-500/20 !border-rose-400/35 !text-white font-semibold" onClick={() => window.openGamesModal?.()}>
@@ -776,7 +952,7 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
   const prevPosRef = useRef<number>(0);
   const travelMs = 1150;
   const hitLinePct = 82;
-  const osuApproachMs = 1150;
+  const osuApproachMs = 820;
 
   const rebuildCharts = useCallback((rawBeats: any[], posMs: number) => {
     const sorted = [...rawBeats].sort((a, b) => Number(a.t) - Number(b.t));
@@ -785,26 +961,57 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
       kind: b.k || 'kick', strength: Number(b.s || 0.7), hit: Number(b.t) < posMs + 600, missed: false,
     }));
 
+    // Plynne rozstawianie kolek osu! bez zawijania w miejscu i nakladania na siebie
     const nodes: OsuNode[] = [];
     let lastT = -1000;
-    let nx = 0.5, ny = 0.45, ang = 0.4;
+    let nx = 0.5, ny = 0.45, ang = 0.35;
     let comboNum = 0, cIdx = 0;
     for (let i = 0; i < sorted.length; i++) {
       const t = Number(sorted[i].t);
       const dt = t - lastT;
-      if (dt < 210) continue;
-      if (dt > 850 || comboNum >= 8) {
+      if (dt < 285) continue;
+      const isJump = dt > 460;
+      if (dt > 850 || comboNum >= 6) {
         comboNum = 1;
         cIdx = (cIdx + 1) % OSU_COLORS.length;
       } else {
         comboNum++;
       }
-      ang += 0.9 + ((i * 7) % 5) * 0.22;
-      const step = Math.min(0.28, Math.max(0.11, (dt / 1000) * 0.34));
-      nx += Math.cos(ang) * step;
-      ny += Math.sin(ang) * step;
-      if (nx < 0.16 || nx > 0.84) { ang = Math.PI - ang; nx = Math.max(0.16, Math.min(0.84, nx)); }
-      if (ny < 0.16 || ny > 0.84) { ang = -ang; ny = Math.max(0.16, Math.min(0.84, ny)); }
+
+      const step = isJump
+        ? Math.min(0.46, Math.max(0.28, (dt / 1000) * 0.44))
+        : Math.min(0.24, Math.max(0.16, (dt / 1000) * 0.38));
+
+      let bestX = nx, bestY = ny, bestScore = -1, bestAng = ang;
+      const baseTurn = isJump ? (((i % 2 === 0) ? 1 : -1) * (1.15 + ((i * 3) % 5) * 0.25)) : (((i % 4 < 2) ? 1 : -1) * 0.32);
+      const recent = nodes.slice(-3);
+
+      for (let tryIdx = 0; tryIdx < 12; tryIdx++) {
+        const candAng = ang + baseTurn + (tryIdx === 0 ? 0 : (tryIdx % 2 === 0 ? 1 : -1) * tryIdx * 0.42);
+        let cx = nx + Math.cos(candAng) * step;
+        let cy = ny + Math.sin(candAng) * step;
+        if (cx < 0.16) cx = 0.16 + (0.16 - cx) * 0.5;
+        if (cx > 0.84) cx = 0.84 - (cx - 0.84) * 0.5;
+        if (cy < 0.15) cy = 0.15 + (0.15 - cy) * 0.5;
+        if (cy > 0.85) cy = 0.85 - (cy - 0.85) * 0.5;
+        cx = Math.max(0.16, Math.min(0.84, cx));
+        cy = Math.max(0.15, Math.min(0.85, cy));
+
+        let minDist = 1.0;
+        for (const prev of recent) {
+          const d = Math.hypot(cx - prev.nx, cy - prev.ny);
+          if (d < minDist) minDist = d;
+        }
+        const edgeMargin = Math.min(cx - 0.14, 0.86 - cx, cy - 0.14, 0.86 - cy);
+        const sc = minDist + Math.min(0.08, edgeMargin * 0.25);
+        if (sc > bestScore) {
+          bestScore = sc;
+          bestX = cx; bestY = cy; bestAng = candAng;
+        }
+        if (minDist >= (isJump ? 0.25 : 0.18)) break;
+      }
+
+      nx = bestX; ny = bestY; ang = bestAng;
       nodes.push({
         id: i, t, nx, ny, num: comboNum, color: OSU_COLORS[cIdx],
         isKick: (sorted[i].k || 'kick') === 'kick',
@@ -868,7 +1075,6 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
     rebuildCharts(rawBeatsRef.current, posMs);
   };
 
-  // Piano Tiles 60 FPS loop
   useEffect(() => {
     if (!open || loading || gameMode !== 'piano') return;
     let raf = 0;
@@ -919,7 +1125,6 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
     return () => cancelAnimationFrame(raf);
   }, [open, loading, gameMode]);
 
-  // osu! 60 FPS Canvas loop
   useEffect(() => {
     if (!open || loading || gameMode !== 'osu') return;
     let raf = 0;
@@ -970,20 +1175,19 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
               continue;
             }
             if (dt <= osuApproachMs) visible.push(nd);
-            if (dt > osuApproachMs + 250) break;
+            if (dt > osuApproachMs + 220) break;
           }
           if (missedAny) {
             comboRef.current = 0; setCombo(0); setJudge('MISS');
             setAcc(accPtsRef.current.total > 0 ? Math.round((accPtsRef.current.earned / accPtsRef.current.total) * 1000) / 10 : 100);
           }
 
-          // Follow-point dotted lines between upcoming visible circles
           for (let i = 0; i < visible.length - 1; i++) {
             const p0 = toXY(visible[i]);
             const p1 = toXY(visible[i + 1]);
             ctx.save();
             ctx.setLineDash([4, 8]);
-            ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+            ctx.strokeStyle = 'rgba(255,255,255,0.24)';
             ctx.lineWidth = 2;
             ctx.beginPath();
             ctx.moveTo(p0.x, p0.y);
@@ -992,28 +1196,25 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
             ctx.restore();
           }
 
-          // Draw circles in reverse so earliest circle sits on top
           for (let i = visible.length - 1; i >= 0; i--) {
             const nd = visible[i];
             const dt = nd.t - posMs;
             const { x, y } = toXY(nd);
             const R = nd.isKick ? 34 : 30;
-            const alpha = Math.max(0.18, Math.min(1, (osuApproachMs - dt) / 280));
+            const alpha = Math.max(0.22, Math.min(1, (osuApproachMs - dt) / 240));
 
             ctx.save();
             ctx.globalAlpha = alpha;
 
-            // Approach circle
             if (dt > 0) {
-              const appR = R * (1 + (dt / osuApproachMs) * 1.9);
+              const appR = R * (1 + (dt / osuApproachMs) * 1.95);
               ctx.strokeStyle = nd.color;
-              ctx.lineWidth = 3;
+              ctx.lineWidth = 3.2;
               ctx.beginPath();
               ctx.arc(x, y, appR, 0, Math.PI * 2);
               ctx.stroke();
             }
 
-            // Glass circle fill
             const grd = ctx.createRadialGradient(x - R * 0.25, y - R * 0.25, 4, x, y, R);
             grd.addColorStop(0, nd.color + 'cc');
             grd.addColorStop(1, nd.color + '55');
@@ -1022,14 +1223,12 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
             ctx.arc(x, y, R, 0, Math.PI * 2);
             ctx.fill();
 
-            // Crisp outer border
-            ctx.strokeStyle = 'rgba(255,255,255,0.92)';
-            ctx.lineWidth = 3.5;
+            ctx.strokeStyle = i === 0 ? '#ffffff' : 'rgba(255,255,255,0.85)';
+            ctx.lineWidth = i === 0 ? 4 : 3;
             ctx.beginPath();
             ctx.arc(x, y, R, 0, Math.PI * 2);
             ctx.stroke();
 
-            // Combo number
             ctx.fillStyle = '#ffffff';
             ctx.font = '800 18px system-ui, -apple-system, sans-serif';
             ctx.textAlign = 'center';
@@ -1038,7 +1237,6 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
             ctx.restore();
           }
 
-          // Floating hit bursts
           const nowT = performance.now();
           osuBurstsRef.current = osuBurstsRef.current.filter(b => nowT - b.born < 420);
           for (const b of osuBurstsRef.current) {
@@ -1126,7 +1324,7 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
         const cx = padX + nd.nx * uw;
         const cy = padY + nd.ny * uh;
         const dist = Math.hypot(tx - cx, ty - cy);
-        if (dist <= 58) {
+        if (dist <= 62) {
           best = nd; bestDist = dist; break;
         }
       }
@@ -1135,8 +1333,8 @@ const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
     best.hit = true;
     const absDt = Math.abs(best.t - posMs);
     let pts = 50, lbl = '50', col = '#fbbf24';
-    if (absDt <= 90 && bestDist <= 46) { pts = 300; lbl = '300'; col = '#38bdf8'; }
-    else if (absDt <= 165) { pts = 100; lbl = '100'; col = '#34d399'; }
+    if (absDt <= 95 && bestDist <= 50) { pts = 300; lbl = '300'; col = '#38bdf8'; }
+    else if (absDt <= 170) { pts = 100; lbl = '100'; col = '#34d399'; }
 
     const cx = padX + best.nx * uw;
     const cy = padY + best.ny * uh;
@@ -1239,45 +1437,96 @@ const AudioSyncHost = memo(function AudioSyncHost({ lang }: { lang: string }) {
   const isEn = lang === 'en';
   const [open, setOpen] = useState<boolean>(false);
   const [offsetMs, setOffsetMs] = useState<number>(() => window.__getAudioOffsetMs?.() || 0);
-  const [metroOn, setMetroOn] = useState<boolean>(false);
-  const [beatFlash, setBeatFlash] = useState<boolean>(false);
-  const [tapStats, setTapStats] = useState<{ samples: number[]; avg: number | null }>({ samples: [], avg: null });
+  const [mode, setMode] = useState<'click' | 'song'>('click');
+  const [running, setRunning] = useState<boolean>(false);
+  const [flashing, setFlashing] = useState<boolean>(false);
+  const [latInfo, setLatInfo] = useState<{ base: number; out: number }>({ base: 0, out: 0 });
 
   const audioCtxRef = useRef<AudioContext | null>(null);
-  const beatTimesRef = useRef<number[]>([]);
-  const metroTimerRef = useRef<any>(null);
+  const timerRef = useRef<any>(null);
+  const offsetRef = useRef<number>(offsetMs);
+  offsetRef.current = offsetMs;
 
   useEffect(() => {
     window.openAudioSyncModal = () => {
       setOffsetMs(window.__getAudioOffsetMs?.() || 0);
-      setTapStats({ samples: [], avg: null });
       setOpen(true);
     };
   }, []);
 
   const saveOffset = useCallback((val: number) => {
-    const clamped = Math.max(-300, Math.min(1500, Math.round(val)));
+    const clamped = Math.max(-200, Math.min(1500, Math.round(val)));
     setOffsetMs(clamped);
+    offsetRef.current = clamped;
     localStorage.setItem('pm_audio_offset_ms', String(clamped));
     window.dispatchEvent(new CustomEvent('pm-audio-offset-changed', { detail: clamped }));
   }, []);
 
-  // Podglad pulsu na zywo ze zsynchronizowanym czasem aktualnego utworu
+  const stopTest = useCallback(() => {
+    clearInterval(timerRef.current);
+    setRunning(false);
+    setFlashing(false);
+    if (audioCtxRef.current) { try { audioCtxRef.current.close(); } catch {} audioCtxRef.current = null; }
+  }, []);
+
+  const startClickTest = useCallback(() => {
+    const AC = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AC) return;
+    if (audioCtxRef.current) { try { audioCtxRef.current.close(); } catch {} }
+    const ctx = new AC();
+    if (ctx.state === 'suspended') { try { ctx.resume(); } catch {} }
+    audioCtxRef.current = ctx;
+    setLatInfo({
+      base: Math.round(((ctx as any).baseLatency || 0) * 1000),
+      out: Math.round(((ctx as any).outputLatency || 0) * 1000),
+    });
+    setRunning(true);
+
+    let nextClickT = ctx.currentTime + 0.35;
+    const schedule = () => {
+      if (!audioCtxRef.current) return;
+      while (nextClickT < ctx.currentTime + 1.4) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(1100, nextClickT);
+        osc.frequency.exponentialRampToValueAtTime(220, nextClickT + 0.045);
+        gain.gain.setValueAtTime(0.65, nextClickT);
+        gain.gain.exponentialRampToValueAtTime(0.001, nextClickT + 0.055);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(nextClickT);
+        osc.stop(nextClickT + 0.065);
+
+        // Blysk nastepuje po czasie T_klik + delayMs (gdy delayMs == opoznienie BT, blysk i uslyszany klik sa jednoczesne!)
+        const waitMs = Math.max(0, (nextClickT - ctx.currentTime) * 1000 + offsetRef.current);
+        setTimeout(() => {
+          if (!audioCtxRef.current) return;
+          setFlashing(true);
+          setTimeout(() => setFlashing(false), 95);
+        }, waitMs);
+
+        nextClickT += 0.95;
+      }
+    };
+    schedule();
+    timerRef.current = setInterval(schedule, 150);
+  }, []);
+
+  // Podglad z aktualnie grajacej piosenki (z uwzglednieniem opoznienia ViPER4Android + BT)
   useEffect(() => {
-    if (!open || metroOn) return;
+    if (!open || mode !== 'song') return;
     let raf = 0;
     let lastFlash = 0;
     const tick = () => {
       const tb = window.__pmTrackBeats;
-      const isPlay = Boolean(window.state?.isPlaying);
-      if (isPlay && Array.isArray(tb?.beats) && tb.beats.length > 0) {
+      if (window.state?.isPlaying && Array.isArray(tb?.beats) && tb.beats.length > 0) {
         const posMs = (window.__pmSyncedTimeSec?.() ?? 0) * 1000;
         for (let i = 0; i < tb.beats.length; i++) {
-          const dt = Math.abs(posMs - tb.beats[i].t);
-          if (dt <= 45 && Date.now() - lastFlash > 180) {
+          if (Math.abs(posMs - tb.beats[i].t) <= 45 && Date.now() - lastFlash > 190) {
             lastFlash = Date.now();
-            setBeatFlash(true);
-            setTimeout(() => setBeatFlash(false), 120);
+            setFlashing(true);
+            setTimeout(() => setFlashing(false), 95);
             break;
           }
         }
@@ -1286,151 +1535,104 @@ const AudioSyncHost = memo(function AudioSyncHost({ lang }: { lang: string }) {
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [open, metroOn]);
+  }, [open, mode]);
 
-  // Metronom 120 BPM (co 500 ms) do kalibracji sluchawek Bluetooth
   useEffect(() => {
-    if (!open || !metroOn) {
-      clearInterval(metroTimerRef.current);
-      if (audioCtxRef.current) { try { audioCtxRef.current.close(); } catch {} audioCtxRef.current = null; }
-      return;
-    }
-    const AC = window.AudioContext || (window as any).webkitAudioContext;
-    if (!AC) return;
-    const ctx = new AC();
-    audioCtxRef.current = ctx;
-    beatTimesRef.current = [];
-    let nextAudioT = ctx.currentTime + 0.15;
-
-    const scheduleClicks = () => {
-      while (nextAudioT < ctx.currentTime + 0.8) {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.setValueAtTime(980, nextAudioT);
-        osc.frequency.exponentialRampToValueAtTime(180, nextAudioT + 0.045);
-        gain.gain.setValueAtTime(0.45, nextAudioT);
-        gain.gain.exponentialRampToValueAtTime(0.001, nextAudioT + 0.06);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(nextAudioT);
-        osc.stop(nextAudioT + 0.07);
-
-        const perfAtBeat = performance.now() + Math.max(0, (nextAudioT - ctx.currentTime) * 1000);
-        beatTimesRef.current.push(perfAtBeat);
-        if (beatTimesRef.current.length > 24) beatTimesRef.current.shift();
-
-        const delayMs = Math.max(0, (nextAudioT - ctx.currentTime) * 1000);
-        setTimeout(() => {
-          setBeatFlash(true);
-          setTimeout(() => setBeatFlash(false), 110);
-        }, delayMs);
-
-        nextAudioT += 0.5;
-      }
-    };
-    scheduleClicks();
-    metroTimerRef.current = setInterval(scheduleClicks, 120);
-    return () => {
-      clearInterval(metroTimerRef.current);
-      try { ctx.close(); } catch {}
-      audioCtxRef.current = null;
-    };
-  }, [open, metroOn]);
-
-  const handleMetroTap = () => {
-    if (!metroOn) { setMetroOn(true); return; }
-    const now = performance.now();
-    const beats = beatTimesRef.current;
-    if (!beats.length) return;
-    // Znajdz najblizszy zaplanowany beat (w zakresie -120ms..+480ms, bo BT opoznia dzwiek)
-    let bestDiff = 9999;
-    for (const bt of beats) {
-      const diff = now - bt;
-      if (diff >= -120 && diff <= 480 && Math.abs(diff) < Math.abs(bestDiff)) {
-        bestDiff = diff;
-      }
-    }
-    if (Math.abs(bestDiff) > 500) return;
-    setTapStats(prev => {
-      const next = [...prev.samples.slice(-5), Math.round(bestDiff)];
-      const avg = Math.round(next.reduce((a, b) => a + b, 0) / next.length);
-      return { samples: next, avg };
-    });
-  };
+    if (!open) stopTest();
+    return () => { clearInterval(timerRef.current); if (audioCtxRef.current) { try { audioCtxRef.current.close(); } catch {} audioCtxRef.current = null; } };
+  }, [open, stopTest]);
 
   if (!open) return null;
 
   return (
-    <GlassDialog open={open} onOpenChange={(v: boolean) => { if (!v) setMetroOn(false); setOpen(v); }}>
-      <GlassDialogContent className="text-white max-h-[86dvh] overflow-y-auto" style={{ zIndex: 2147482900 }}>
-        <GlassDialogTitle>{isEn ? 'Audio Delay Sync (Bluetooth / EQ)' : 'Synchronizacja opóźnienia (Bluetooth / EQ)'}</GlassDialogTitle>
-        <div className="flex flex-col gap-3.5 text-white">
-          <div className="text-[12px] text-white/70 leading-relaxed">
-            {isEn
-              ? 'If Bluetooth headphones or DSP equalizers (ViPER4Android) delay the sound, increase this offset so games and the visualizer wait for what you actually hear.'
-              : 'Jeśli słuchawki Bluetooth lub korektor (ViPER4Android) opóźniają dźwięk, zwiększ przesunięcie na plus (+), aby gry i wizualizator czekały dokładnie na dźwięk w słuchawkach.'}
+    <GlassDialog open={open} onOpenChange={(v: boolean) => { if (!v) stopTest(); setOpen(v); }}>
+      <GlassDialogContent className="text-white max-h-[88dvh] overflow-y-auto" style={{ zIndex: 2147482900 }}>
+        <GlassDialogTitle className="text-center">{isEn ? 'Audio Latency Sync' : 'Synchronizacja opóźnienia'}</GlassDialogTitle>
+        <div className="flex flex-col items-center gap-4 text-white pt-1">
+          <div className="w-full max-w-[240px]">
+            <GlassTabs
+              aria-label="Sync mode"
+              size="sm"
+              value={mode}
+              onValueChange={(v: string) => { stopTest(); setMode(v === 'song' ? 'song' : 'click'); }}
+              className="w-full bg-white/10 text-white border border-white/15 [&_button]:flex-1 [&_button]:justify-center [&_button]:text-white/75"
+              highlightClassName="!bg-white/22 !text-white"
+              options={[{ value: 'click', label: isEn ? 'Flash + Click' : 'Błysk + Klik' }, { value: 'song', label: isEn ? 'Current Song' : 'Puls piosenki' }]}
+            />
           </div>
 
-          <div className="flex items-center justify-between px-3 py-2.5 rounded-2xl bg-white/8 border border-white/15">
-            <div className="flex items-center gap-3">
-              <div className={`w-6 h-6 rounded-full transition-all duration-100 ${beatFlash ? 'bg-rose-400 scale-125 shadow-[0_0_18px_rgba(255,46,76,0.95)]' : 'bg-white/25'}`} />
-              <div className="text-[12px] font-semibold text-white/80">
-                {metroOn ? (isEn ? 'Metronome 120 BPM' : 'Metronom 120 BPM') : (isEn ? 'Live beat pulse preview' : 'Podgląd pulsu utworu')}
-              </div>
-            </div>
-            <div className="text-[18px] font-black text-emerald-300 tabular-nums">{offsetMs >= 0 ? `+${offsetMs}` : offsetMs} ms</div>
-          </div>
-
-          <div className="w-full py-1" onTouchStart={(e) => e.stopPropagation()}>
-            <RangeSlider min={-300} max={1500} step={10} value={offsetMs} label="" showValue={false} theme="dark" color="#34d399" size="md" onChange={saveOffset} />
-          </div>
-
-          <div className="grid grid-cols-5 gap-1.5">
-            {[-50, -10, 0, 10, 50].map((d) => (
-              <GlassButton key={d} size="sm" material="clear" className="!h-8 !px-0 !bg-white/10 !border-white/15 !text-white text-xs font-bold" onClick={() => (d === 0 ? saveOffset(0) : saveOffset(offsetMs + d))}>
-                {d === 0 ? '0 ms' : (d > 0 ? `+${d}` : String(d))}
-              </GlassButton>
-            ))}
-          </div>
-
-          <div className="flex flex-wrap gap-1.5">
-            {[200, 400, 650, 900, 1100].map((p) => (
-              <button key={p} type="button" onClick={() => saveOffset(p)} className={`px-2.5 py-1 rounded-full border text-[11px] font-bold ${offsetMs === p ? 'bg-emerald-500/35 border-emerald-400 text-white' : 'bg-white/8 border-white/15 text-white/75'}`}>
-                +{p} ms
-              </button>
-            ))}
-          </div>
-
-          <div className="rounded-2xl bg-white/6 border border-white/12 p-3 flex flex-col gap-2.5">
-            <div className="flex items-center justify-between">
-              <span className="text-[12.5px] font-bold">{isEn ? 'Tap Calibration' : 'Kalibracja kliknięciem'}</span>
-              <GlassButton size="sm" material="tinted" className={`!h-7 !px-3 text-[11px] font-bold ${metroOn ? '!bg-rose-500/35 !border-rose-400' : '!bg-white/15'}`} onClick={() => setMetroOn(v => !v)}>
-                {metroOn ? (isEn ? 'Stop' : 'Stop') : (isEn ? 'Start click' : 'Włącz klik')}
-              </GlassButton>
-            </div>
-            <button
-              type="button"
-              onPointerDown={(e) => { e.preventDefault(); handleMetroTap(); }}
-              className="w-full h-12 rounded-2xl border border-white/25 bg-gradient-to-r from-sky-500/25 to-emerald-500/25 active:scale-95 transition-transform font-extrabold text-[13px] text-white"
+          {/* Kolo blysku w stylu tonal.fm */}
+          <div className="py-2 flex items-center justify-center">
+            <div
+              className={`w-36 h-36 rounded-full border-2 transition-all duration-75 flex items-center justify-center ${
+                flashing
+                  ? 'bg-white border-white scale-105 shadow-[0_0_55px_rgba(255,255,255,0.95)]'
+                  : 'bg-zinc-700/55 border-white/25 shadow-inner'
+              }`}
             >
-              {metroOn ? (isEn ? 'TAP WHEN YOU HEAR THE CLICK' : 'STUKNIJ GDY USŁYSZYSZ DŹWIĘK') : (isEn ? 'START METRONOME TEST' : 'URUCHOM TEST METRONOMU')}
-            </button>
-            {tapStats.avg !== null && (
-              <div className="flex items-center justify-between gap-2 text-[12px]">
-                <span className="text-white/75">
-                  {isEn ? `Measured (${tapStats.samples.length}): ` : `Zmierzono (${tapStats.samples.length}): `}
-                  <strong className="text-emerald-300">{tapStats.avg} ms</strong>
+              {mode === 'song' && !window.state?.isPlaying ? (
+                <span className="text-[11px] font-bold text-white/60 text-center px-3">
+                  {isEn ? 'Play a song' : 'Włącz utwór'}
                 </span>
-                <GlassButton size="sm" material="tinted" className="!h-7 !px-3 !bg-emerald-500/35 !border-emerald-400 !text-white text-xs font-bold" onClick={() => { saveOffset(tapStats.avg || 0); setMetroOn(false); window.showToast?.((isEn ? 'Synced: ' : 'Zsynchronizowano: ') + `${tapStats.avg} ms`); }}>
-                  {isEn ? 'Apply' : 'Zastosuj'}
+              ) : null}
+            </div>
+          </div>
+
+          {mode === 'click' && (
+            <GlassButton
+              size="md"
+              material="tinted"
+              className={`w-full max-w-[240px] !h-11 font-extrabold text-[15px] ${running ? '!bg-rose-600/85 !border-rose-400 !text-white' : '!bg-emerald-500/75 !border-emerald-300 !text-black'}`}
+              onClick={() => (running ? stopTest() : startClickTest())}
+            >
+              <span className="inline-flex items-center gap-2">
+                {running ? StopSvg : <Play size={14} />}
+                <span>{running ? (isEn ? 'Stop' : 'Zatrzymaj') : (isEn ? 'Start' : 'Start')}</span>
+              </span>
+            </GlassButton>
+          )}
+
+          {/* OPOZNIENIE BLYSKU + suwak naszego repozytorium */}
+          <div className="w-full flex flex-col gap-2 pt-1">
+            <div className="flex items-baseline justify-between px-1">
+              <span className="text-[11px] font-bold uppercase tracking-[0.12em] text-white/65">
+                {isEn ? 'FLASH DELAY' : 'OPÓŹNIENIE BŁYSKU'}
+              </span>
+              <span className="text-[24px] font-black tabular-nums text-white">
+                {offsetMs} <span className="text-[14px] font-semibold text-white/65">ms</span>
+              </span>
+            </div>
+
+            <div className="w-full py-1" onTouchStart={(e) => e.stopPropagation()}>
+              <RangeSlider min={-200} max={1500} step={10} value={offsetMs} label="" showValue={false} theme="dark" color="#ffffff" size="md" onChange={saveOffset} />
+            </div>
+
+            <div className="grid grid-cols-5 gap-1.5">
+              {[-50, -10, 0, 10, 50].map((d) => (
+                <GlassButton key={d} size="sm" material="clear" className="!h-8 !px-0 !bg-white/10 !border-white/15 !text-white text-xs font-bold" onClick={() => (d === 0 ? saveOffset(0) : saveOffset(offsetMs + d))}>
+                  {d === 0 ? '0 ms' : (d > 0 ? `+${d}` : String(d))}
                 </GlassButton>
-              </div>
-            )}
+              ))}
+            </div>
+          </div>
+
+          <p className="text-[12px] text-white/65 text-center leading-relaxed px-2">
+            {isEn
+              ? 'Increase the delay until the flash and click appear simultaneous. This value approximately matches your audio output latency.'
+              : 'Zwiększaj opóźnienie, aż błysk i klik wydadzą się równoczesne. Ta wartość odpowiada wtedy w przybliżeniu opóźnieniu wyjścia audio.'}
+          </p>
+
+          <div className="w-full flex flex-col gap-2 items-center">
+            <div className="px-4 py-1.5 rounded-full bg-white/6 border border-white/12 text-[11.5px] text-white/65 tabular-nums">
+              {isEn ? 'Browser base latency:' : 'Bazowe opóźnienie przeglądarki:'} <strong className="text-white">{latInfo.base} ms</strong>
+            </div>
+            <div className="px-4 py-1.5 rounded-full bg-white/6 border border-white/12 text-[11.5px] text-white/65 tabular-nums">
+              {isEn ? 'Reported output latency:' : 'Zgłaszane opóźnienie wyjścia:'} <strong className="text-white">{latInfo.out} ms</strong>
+            </div>
           </div>
         </div>
         <GlassDialogFooter>
-          <GlassDialogClose variant="solid" onClick={() => setMetroOn(false)}>{isEn ? 'Done' : 'Gotowe'}</GlassDialogClose>
+          <GlassDialogClose variant="solid" onClick={stopTest}>{isEn ? 'Done' : 'Gotowe'}</GlassDialogClose>
         </GlassDialogFooter>
       </GlassDialogContent>
     </GlassDialog>
@@ -1904,7 +2106,7 @@ const HomeMoodsHost = memo(function HomeMoodsHost({ lang }: { lang: string }) {
     ensureSlot();
     const obs = new MutationObserver(ensureSlot);
     const vp = document.getElementById('viewport');
-    if (vp) obs.observe(vp, { childList: true, subtree: true });
+    if (vp) obs.observe(vp, { childList: true });
     window.addEventListener('pm-view-sync', ensureSlot);
     window.addEventListener('pm-lang-changed', ensureSlot);
     const t = setInterval(ensureSlot, 200);

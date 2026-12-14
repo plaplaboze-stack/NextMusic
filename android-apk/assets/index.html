@@ -434,7 +434,7 @@
     .lg-tab-btn.hovered { color: #ffffff; transform: scale(1.07); }
 
     /* NOW PLAYING SHEET */
-    .np-modal {
+    .np-modal { backface-visibility: hidden; -webkit-backface-visibility: hidden;
       position: fixed; inset: 0; background: linear-gradient(180deg, #271219 0%, #07070a 68%);
       z-index: 80; display: flex; flex-direction: column; padding: 18px 22px 28px;
       transform: translateY(100%); transition: transform 0.28s cubic-bezier(.2,.9,.3,1);
@@ -2054,7 +2054,7 @@ body { background-image: none !important; background-color: #07070a !important; 
     window.render();
   });
 </script>
-<script src="/lg-real.js?v=50"></script>
-<script src="/telemetry.js?v=50"></script>
+<script src="/lg-real.js?v=52"></script>
+<script src="/telemetry.js?v=52"></script>
 </body>
 </html>
