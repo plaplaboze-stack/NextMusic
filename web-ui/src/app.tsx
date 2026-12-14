@@ -49,6 +49,9 @@ declare global {
     selectHomeMood?: (m: string) => void;
     openArtistPanel?: (name: string, bid?: string) => void;
     openGamesModal?: () => void;
+    openAudioSyncModal?: () => void;
+    __getAudioOffsetMs?: () => number;
+    __pmSyncedTimeSec?: () => number;
     PulseNative?: { getYtCookies?: () => string; openYtMusicLogin?: () => void };
   }
 }
@@ -179,6 +182,17 @@ function decodeB64Bytes(b64: string): Uint8Array | null {
   }
 }
 
+window.__getAudioOffsetMs = function (): number {
+  const v = Number(localStorage.getItem('pm_audio_offset_ms') || 0);
+  return Number.isFinite(v) ? Math.max(-300, Math.min(1500, v)) : 0;
+};
+
+window.__pmSyncedTimeSec = function (): number {
+  const raw = Number(window.__pmRealTimeSec?.() || 0);
+  const offSec = (window.__getAudioOffsetMs?.() || 0) / 1000;
+  return Math.max(0, raw - offSec);
+};
+
 const PlayVisualizerButton = memo(function PlayVisualizerButton({
   playing,
   onClick,
@@ -189,6 +203,7 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const smoothRef = useRef<Float32Array>(new Float32Array(28));
   const specCacheRef = useRef<{ b64: string; bytes: Uint8Array | null }>({ b64: '', bytes: null });
+  const fftHistRef = useRef<Array<{ t: number; fft16: number[]; bass: number }>>([]);
   const playingRef = useRef<boolean>(playing);
   playingRef.current = playing;
 
@@ -208,14 +223,32 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
           const isPlay = playingRef.current;
           const ns = window.__pmNativeState;
           const tb = window.__pmTrackBeats;
-          const posMs = (window.__pmRealTimeSec?.() || 0) * 1000;
+          const offsetMs = window.__getAudioOffsetMs?.() || 0;
+          const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
+
+          if (isPlay && ns?.hasVis && Array.isArray(ns.fft16) && ns.fft16.length >= 16) {
+            const hist = fftHistRef.current;
+            hist.push({ t: nowMs, fft16: [...ns.fft16], bass: Number(ns.bass || 0) });
+            if (hist.length > 130) hist.shift();
+          }
 
           const raw16 = new Float32Array(16);
           let bassVal = 0;
 
           if (isPlay && ns?.hasVis && Array.isArray(ns.fft16) && ns.fft16.length >= 16) {
-            for (let i = 0; i < 16; i++) raw16[i] = Math.min(1, Number(ns.fft16[i] || 0) / 255);
-            bassVal = Math.min(1, Number(ns.bass || 0) / 255);
+            let sample = { fft16: ns.fft16, bass: Number(ns.bass || 0) };
+            if (offsetMs > 30 && fftHistRef.current.length > 0) {
+              const targetT = nowMs - offsetMs;
+              const hist = fftHistRef.current;
+              let best = hist[0];
+              for (let i = hist.length - 1; i >= 0; i--) {
+                best = hist[i];
+                if (hist[i].t <= targetT) break;
+              }
+              sample = best;
+            }
+            for (let i = 0; i < 16; i++) raw16[i] = Math.min(1, Number(sample.fft16[i] || 0) / 255);
+            bassVal = Math.min(1, Number(sample.bass || 0) / 255);
           } else if (isPlay && tb?.spec_b64) {
             if (specCacheRef.current.b64 !== tb.spec_b64) {
               specCacheRef.current = { b64: tb.spec_b64, bytes: decodeB64Bytes(tb.spec_b64) };
@@ -229,7 +262,7 @@ const PlayVisualizerButton = memo(function PlayVisualizerButton({
               bassVal = (raw16[0] + raw16[1] + raw16[2]) / 3;
             }
           } else if (isPlay) {
-            const t = nowMs * 0.004;
+            const t = (nowMs - Math.max(0, offsetMs)) * 0.004;
             for (let i = 0; i < 16; i++) {
               raw16[i] = 0.20 + 0.16 * Math.abs(Math.sin(t + i * 0.55));
             }
@@ -363,7 +396,7 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
     e.stopPropagation();
     const dt = Math.max(1, Date.now() - startRef.current.t);
     const vel = dragX / dt;
-    const width = containerRef.current?.clientWidth || 280;
+    const width = containerRef.current?.clientWidth || 300;
 
     if (dragX < -54 || (dragX < -20 && vel < -0.35)) {
       if (hasNext) {
@@ -391,7 +424,7 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
   const next3 = queue.length > 3 ? queue[(curIdx + 3) % queue.length] : null;
   const prev1 = queue.length > 1 ? queue[(curIdx - 1 + queue.length) % queue.length] : null;
 
-  const w = 248;
+  const w = 260;
   const p = Math.max(-1, Math.min(1, dragX / w));
   const nextLift = p < 0 ? Math.abs(p) : 0;
   const prevCome = p > 0 ? p : 0;
@@ -404,12 +437,15 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
 
   const totalDots = Math.min(6, Math.max(1, queue.length));
   const activeDot = queue.length <= 6 ? curIdx : Math.min(5, Math.floor((curIdx / Math.max(1, queue.length - 1)) * 5));
+  const cardDim = 'clamp(206px, min(64vw, 31vh), 252px)';
+  const baseShift = stackCards.length > 0 ? 28 : 0;
 
   return (
-    <div className="w-full flex flex-col items-center my-auto py-1" data-np-carousel="1">
+    <div className="w-full flex flex-col items-center my-auto py-0.5" data-np-carousel="1">
       <div
         ref={containerRef}
-        className="relative w-full max-w-[330px] h-[252px] flex items-center justify-center touch-pan-y select-none"
+        className="relative w-full max-w-[360px] flex items-center justify-center touch-pan-y select-none"
+        style={{ height: 'clamp(220px, 32.5vh, 268px)' }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
@@ -417,16 +453,15 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
       >
         {stackCards.map(({ track, depth, key }) => {
           const effDepth = Math.max(0, depth - nextLift + prevCome * 0.45);
-          const baseShift = stackCards.length > 0 ? 26 : 0;
-          const tx = baseShift - effDepth * 32;
+          const tx = baseShift - effDepth * 33;
           const sc = Math.max(0.70, 1 - effDepth * 0.095);
-          const op = Math.max(0.32, 1 - effDepth * 0.20);
+          const op = Math.max(0.35, 1 - effDepth * 0.20);
           const br = Math.max(0.50, 1 - effDepth * 0.16);
           return (
             <div
               key={key}
-              className="absolute w-[212px] h-[212px] rounded-[22px] overflow-hidden border border-white/25 shadow-[0_18px_40px_rgba(0,0,0,0.68)] bg-zinc-900 pointer-events-none"
-              style={{ zIndex: 10 - depth, transform: `translate3d(${tx}px, 0, 0) scale(${sc})`, opacity: op, filter: `brightness(${br})`, transition: transitionCss }}
+              className="absolute rounded-[24px] overflow-hidden border border-white/25 shadow-[0_18px_40px_rgba(0,0,0,0.68)] bg-zinc-900 pointer-events-none"
+              style={{ width: cardDim, height: cardDim, zIndex: 10 - depth, transform: `translate3d(${tx}px, 0, 0) scale(${sc})`, opacity: op, filter: `brightness(${br})`, transition: transitionCss }}
             >
               <img src={thumbOf(track)} alt="" onError={(e) => { (e.currentTarget as HTMLImageElement).src = '/icon-192.png'; }} className="w-full h-full object-cover" />
             </div>
@@ -435,29 +470,31 @@ const QueueCoverCarousel = memo(function QueueCoverCarousel({
 
         {prev1 && prevCome > 0.01 && (
           <div
-            className="absolute w-[204px] h-[204px] rounded-[22px] overflow-hidden border border-white/30 shadow-[0_22px_50px_rgba(0,0,0,0.72)] bg-zinc-900 pointer-events-none"
-            style={{ zIndex: 35, transform: `translate3d(${-270 + dragX + 12}px, 0, 0) rotate(${(1 - prevCome) * -6}deg) scale(${0.92 + 0.08 * prevCome})`, opacity: Math.min(1, 0.35 + prevCome * 0.65), transition: transitionCss }}
+            className="absolute rounded-[24px] overflow-hidden border border-white/30 shadow-[0_22px_50px_rgba(0,0,0,0.72)] bg-zinc-900 pointer-events-none"
+            style={{ width: cardDim, height: cardDim, zIndex: 35, transform: `translate3d(${-270 + dragX + baseShift}px, 0, 0) rotate(${(1 - prevCome) * -6}deg) scale(${0.92 + 0.08 * prevCome})`, opacity: Math.min(1, 0.35 + prevCome * 0.65), transition: transitionCss }}
           >
-            <img src={thumbOf(prev1)} alt="" className="w-full h-full object-cover" />
+            <img src={thumbOf(prev1)} alt="" onError={(e) => { (e.currentTarget as HTMLImageElement).src = '/icon-192.png'; }} className="w-full h-full object-cover" />
           </div>
         )}
 
         <div
-          className="relative w-[212px] h-[212px] rounded-[22px] overflow-hidden border border-white/30 shadow-[0_24px_54px_rgba(0,0,0,0.75)] bg-zinc-900"
+          className="relative rounded-[24px] overflow-hidden border border-white/30 shadow-[0_24px_54px_rgba(0,0,0,0.75)] bg-zinc-900"
           style={{
+            width: cardDim,
+            height: cardDim,
             zIndex: 25,
-            transform: `translate3d(${(stackCards.length > 0 ? 26 : 0) + (dragX < 0 ? dragX : -prevCome * 32)}px, 0, 0) rotate(${dragX < 0 ? p * 7 : 0}deg) scale(${dragX < 0 ? 1 - nextLift * 0.08 : 1 - prevCome * 0.10})`,
+            transform: `translate3d(${baseShift + (dragX < 0 ? dragX : -prevCome * 33)}px, 0, 0) rotate(${dragX < 0 ? p * 7 : 0}deg) scale(${dragX < 0 ? 1 - nextLift * 0.08 : 1 - prevCome * 0.10})`,
             opacity: dragX < 0 ? Math.max(0.15, 1 - nextLift * 0.85) : Math.max(0.55, 1 - prevCome * 0.35),
             transition: transitionCss,
           }}
         >
           <img id="np-cover" src={thumbOf(cur)} alt={cur.title || ''} onError={(e) => { (e.currentTarget as HTMLImageElement).src = '/icon-192.png'; }} className="w-full h-full object-cover pointer-events-none" />
-          <div className="absolute inset-0 rounded-[22px] ring-1 ring-inset ring-white/25 pointer-events-none" />
+          <div className="absolute inset-0 rounded-[24px] ring-1 ring-inset ring-white/25 pointer-events-none" />
         </div>
       </div>
 
       {queue.length > 1 && (
-        <div className="flex items-center justify-center gap-1.5 mt-1.5">
+        <div className="flex items-center justify-center gap-1.5 mt-2">
           {Array.from({ length: totalDots }).map((_, i) => (
             <span key={i} className={i === activeDot ? 'w-4 h-1.5 rounded-full bg-white transition-all duration-200' : 'w-1.5 h-1.5 rounded-full bg-white/30 transition-all duration-200'} />
           ))}
@@ -509,7 +546,6 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
       }));
     }, 280);
 
-    // Wlasny, czysty gest w dol na #np-modal (nie gryzie sie z karuzela pozioma ani suwakiem!)
     const npEl = document.getElementById('np-modal');
     if (npEl && !npEl.dataset.swipeDownBoundV4) {
       npEl.dataset.swipeDownBoundV4 = '1';
@@ -632,7 +668,7 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
 
   return (
     <div className="flex flex-col h-full w-full justify-between text-white select-none">
-      <div className="flex items-center justify-between pt-1 pb-1">
+      <div className="flex items-center justify-between pt-0.5 pb-0.5">
         <GlassButton aria-label={isEn ? 'Close' : 'Zamknij'} size="sm" material="clear" className="!h-9 !w-9 !px-0 !bg-white/10 !border-white/20 !text-white" onClick={() => (window.__smoothCloseNpModal ? window.__smoothCloseNpModal() : window.openNowPlaying?.(false))}>
           <ChevronDown size={18} />
         </GlassButton>
@@ -640,9 +676,9 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         <div className="w-9 h-9" />
       </div>
 
-      <QueueCoverCarousel queue={[...(snap.queue || [])]} queueSig={(snap.queue || []).map((t: any) => t?.id || "").join("|")} curIdx={Math.max(0, snap.idx)} onNext={() => window.nextTrack?.()} onPrev={() => window.prevTrack?.()} />
+      <QueueCoverCarousel queue={[...(snap.queue || [])]} queueSig={(snap.queue || []).map((t: any) => t?.id || '').join('|')} curIdx={Math.max(0, snap.idx)} onNext={() => window.nextTrack?.()} onPrev={() => window.prevTrack?.()} />
 
-      <div className="px-1">
+      <div className="px-1 mt-1">
         <div id="np-title" className="text-[20px] font-extrabold text-white truncate">{curr?.title || (isEn ? 'Choose a track' : 'Wybierz utwór')}</div>
         <div id="np-artist" onClick={() => { if (curr?.artist) window.openArtistPanel?.(curr.artist); }} className="text-[14px] text-white/65 truncate mt-0.5 underline decoration-white/25 underline-offset-2 cursor-pointer">
           {curr?.artist || 'NextMusic'}
@@ -657,7 +693,7 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         <RangeSlider min={0} max={100} step={1} value={Math.round(pct)} label="" showValue={false} theme="dark" color="#ffffff" size="sm" onChange={(v: number) => { if (snap.dur > 0) window.seekToSec?.((v / 100) * snap.dur); }} />
       </div>
 
-      <div className="flex items-center justify-between w-full max-w-[330px] mx-auto my-2">
+      <div className="flex items-center justify-between w-full max-w-[336px] mx-auto my-2.5">
         <button type="button" onClick={() => { window.toggleShuffle?.(); syncNow(); }} className={`p-2 rounded-full transition-colors ${snap.shuffle ? 'text-rose-400' : 'text-white/60'}`} aria-label="Shuffle">{ShuffleIcon}</button>
         <button type="button" onClick={() => window.prevTrack?.()} className="p-2 text-white active:scale-90 transition-transform" aria-label="Previous">{PrevIcon}</button>
         <PlayVisualizerButton playing={snap.playing} onClick={() => { window.togglePlay?.(); setTimeout(syncNow, 40); }} />
@@ -665,8 +701,8 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         <button type="button" onClick={() => { window.toggleRepeat?.(); syncNow(); }} className={`p-2 rounded-full transition-colors ${snap.repeat ? 'text-rose-400' : 'text-white/60'}`} aria-label="Repeat">{RepeatIcon}</button>
       </div>
 
-      <div className="flex justify-center">
-        <GlassButtonGroup aria-label="Skip feedback" size="sm" material="tinted" className="bg-zinc-900/80 text-white">
+      <div className="flex justify-center mt-1.5 mb-3">
+        <GlassButtonGroup aria-label="Skip feedback" size="md" material="tinted" className="bg-zinc-900/80 text-white [&_button]:!px-3.5">
           <GlassButtonGroupItem onClick={() => handleContextSkip('skip_heard')}>{isEn ? 'Already know' : 'Już znam'}</GlassButtonGroupItem>
           <GlassButtonGroupSeparator />
           <GlassButtonGroupItem onClick={() => handleContextSkip('skip_mood')}>{isEn ? 'Different mood' : 'Inny nastrój'}</GlassButtonGroupItem>
@@ -675,17 +711,17 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         </GlassButtonGroup>
       </div>
 
-      <div className="flex flex-col items-center gap-1 mt-1.5" data-np-rate="1">
-        <div className="grid grid-cols-10 gap-1 w-full max-w-[340px]" onTouchStart={(e) => e.stopPropagation()}>
+      <div className="flex flex-col items-center my-1.5" data-np-rate="1">
+        <div className="grid grid-cols-10 gap-1.5 w-full max-w-[360px]" onTouchStart={(e) => e.stopPropagation()}>
           {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => {
             const active = curRating === n;
             const activeCls = n <= 3
-              ? 'bg-rose-500/55 border-rose-400 text-white shadow-[0_0_12px_rgba(244,63,94,0.45)]'
+              ? 'bg-rose-500/55 border-rose-400 text-white shadow-[0_0_14px_rgba(244,63,94,0.45)]'
               : n <= 6
               ? 'bg-amber-400/40 border-amber-300 text-white'
-              : 'bg-emerald-500/55 border-emerald-300 text-white shadow-[0_0_12px_rgba(16,185,129,0.45)]';
+              : 'bg-emerald-500/55 border-emerald-300 text-white shadow-[0_0_14px_rgba(16,185,129,0.45)]';
             return (
-              <button key={n} type="button" onClick={() => handleRate(n)} className={`h-7 rounded-full border text-[11px] font-bold transition-all active:scale-90 ${active ? activeCls : 'bg-white/8 border-white/12 text-white/65'}`}>
+              <button key={n} type="button" onClick={() => handleRate(n)} className={`h-8 rounded-full border text-[12px] font-bold transition-all active:scale-90 ${active ? activeCls : 'bg-white/8 border-white/14 text-white/70'}`}>
                 {n}
               </button>
             );
@@ -693,7 +729,7 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
         </div>
       </div>
 
-      <div className="flex items-center justify-center gap-2.5 w-full max-w-[340px] mx-auto pt-2">
+      <div className="flex items-center justify-center gap-2.5 w-full max-w-[356px] mx-auto pt-3 pb-1">
         <GlassButton size="sm" material="clear" className="flex-1 !h-10 !bg-white/10 !border-white/20 !text-white font-semibold" onClick={() => { window.openNowPlaying?.(false); window.openQlSheet?.('queue'); }}>
           {isEn ? 'Queue' : 'Kolejka'}
         </GlassButton>
@@ -709,14 +745,20 @@ const NowPlayingHost = memo(function NowPlayingHost({ lang }: { lang: string }) 
 });
 
 type GameTile = { id: number; t: number; lane: number; kind: string; strength: number; hit: boolean; missed: boolean };
+type OsuNode = { id: number; t: number; nx: number; ny: number; num: number; color: string; isKick: boolean; hit: boolean; missed: boolean };
+type OsuBurst = { x: number; y: number; label: string; color: string; born: number };
 
-const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) {
+const OSU_COLORS = ['#fb7185', '#38bdf8', '#34d399', '#fbbf24'];
+
+const GamesHost = memo(function GamesHost({ lang }: { lang: string }) {
   const isEn = lang === 'en';
   const [open, setOpen] = useState<boolean>(false);
+  const [gameMode, setGameMode] = useState<'piano' | 'osu'>('piano');
   const [loading, setLoading] = useState<boolean>(false);
   const [beatsInfo, setBeatsInfo] = useState<{ bpm: number; totalBeats: number; trackTitle: string }>({ bpm: 120, totalBeats: 0, trackTitle: '' });
   const [score, setScore] = useState<number>(0);
   const [combo, setCombo] = useState<number>(0);
+  const [acc, setAcc] = useState<number>(100);
   const [judge, setJudge] = useState<string>('');
   const [laneFlash, setLaneFlash] = useState<number[]>([0, 0, 0, 0]);
   const [kickPulse, setKickPulse] = useState<boolean>(false);
@@ -724,17 +766,63 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
 
   const tilesRef = useRef<GameTile[]>([]);
+  const osuNodesRef = useRef<OsuNode[]>([]);
+  const osuBurstsRef = useRef<OsuBurst[]>([]);
+  const osuCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const rawBeatsRef = useRef<any[]>([]);
   const scoreRef = useRef<number>(0);
   const comboRef = useRef<number>(0);
+  const accPtsRef = useRef<{ earned: number; total: number }>({ earned: 0, total: 0 });
   const prevPosRef = useRef<number>(0);
   const travelMs = 1150;
   const hitLinePct = 82;
+  const osuApproachMs = 1150;
+
+  const rebuildCharts = useCallback((rawBeats: any[], posMs: number) => {
+    const sorted = [...rawBeats].sort((a, b) => Number(a.t) - Number(b.t));
+    tilesRef.current = sorted.map((b, i) => ({
+      id: i, t: Number(b.t), lane: Math.max(0, Math.min(3, Number(b.l ?? (i % 4)))),
+      kind: b.k || 'kick', strength: Number(b.s || 0.7), hit: Number(b.t) < posMs + 600, missed: false,
+    }));
+
+    const nodes: OsuNode[] = [];
+    let lastT = -1000;
+    let nx = 0.5, ny = 0.45, ang = 0.4;
+    let comboNum = 0, cIdx = 0;
+    for (let i = 0; i < sorted.length; i++) {
+      const t = Number(sorted[i].t);
+      const dt = t - lastT;
+      if (dt < 210) continue;
+      if (dt > 850 || comboNum >= 8) {
+        comboNum = 1;
+        cIdx = (cIdx + 1) % OSU_COLORS.length;
+      } else {
+        comboNum++;
+      }
+      ang += 0.9 + ((i * 7) % 5) * 0.22;
+      const step = Math.min(0.28, Math.max(0.11, (dt / 1000) * 0.34));
+      nx += Math.cos(ang) * step;
+      ny += Math.sin(ang) * step;
+      if (nx < 0.16 || nx > 0.84) { ang = Math.PI - ang; nx = Math.max(0.16, Math.min(0.84, nx)); }
+      if (ny < 0.16 || ny > 0.84) { ang = -ang; ny = Math.max(0.16, Math.min(0.84, ny)); }
+      nodes.push({
+        id: i, t, nx, ny, num: comboNum, color: OSU_COLORS[cIdx],
+        isKick: (sorted[i].k || 'kick') === 'kick',
+        hit: t < posMs + 650, missed: false,
+      });
+      lastT = t;
+    }
+    osuNodesRef.current = nodes;
+    osuBurstsRef.current = [];
+  }, []);
 
   const prepareGame = useCallback(async () => {
     const curr = window.state?.queue?.[window.state?.currentIndex];
     if (!curr) { window.showToast?.(isEn ? 'Play a song first!' : 'Najpierw włącz utwór!'); return; }
     setOpen(true);
-    setScore(0); setCombo(0); scoreRef.current = 0; comboRef.current = 0; setJudge('');
+    setScore(0); setCombo(0); setAcc(100); scoreRef.current = 0; comboRef.current = 0;
+    accPtsRef.current = { earned: 0, total: 0 };
+    setJudge('');
     setLoading(true);
     setIsPlaying(Boolean(window.state?.isPlaying));
 
@@ -747,7 +835,7 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
       } catch {}
     }
 
-    const posMs = (window.__pmRealTimeSec?.() || 0) * 1000;
+    const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
     prevPosRef.current = posMs;
     let rawBeats: any[] = Array.isArray(data?.beats) ? data.beats : [];
     const bpm = Number(data?.bpm || 120);
@@ -763,26 +851,31 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
       }
     }
 
-    const built: GameTile[] = rawBeats.map((b, i) => ({
-      id: i, t: Number(b.t), lane: Math.max(0, Math.min(3, Number(b.l ?? (i % 4)))),
-      kind: b.k || 'kick', strength: Number(b.s || 0.7), hit: Number(b.t) < posMs + 600, missed: false,
-    }));
-
-    tilesRef.current = built;
-    setBeatsInfo({ bpm, totalBeats: built.length, trackTitle: curr.title || 'NextMusic' });
+    rawBeatsRef.current = rawBeats;
+    rebuildCharts(rawBeats, posMs);
+    setBeatsInfo({ bpm, totalBeats: rawBeats.length, trackTitle: curr.title || 'NextMusic' });
     setLoading(false);
     if (!window.state?.isPlaying) window.togglePlay?.();
-  }, [isEn]);
+  }, [isEn, rebuildCharts]);
 
   useEffect(() => { window.openGamesModal = prepareGame; }, [prepareGame]);
 
+  const switchMode = (m: 'piano' | 'osu') => {
+    setGameMode(m);
+    const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
+    scoreRef.current = 0; comboRef.current = 0; accPtsRef.current = { earned: 0, total: 0 };
+    setScore(0); setCombo(0); setAcc(100); setJudge('');
+    rebuildCharts(rawBeatsRef.current, posMs);
+  };
+
+  // Piano Tiles 60 FPS loop
   useEffect(() => {
-    if (!open || loading) return;
+    if (!open || loading || gameMode !== 'piano') return;
     let raf = 0;
     let lastKickFlash = 0;
 
     const tick = () => {
-      const posMs = (window.__pmRealTimeSec?.() || 0) * 1000;
+      const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
       const tiles = tilesRef.current;
       if (posMs < prevPosRef.current - 1500) {
         for (let i = 0; i < tiles.length; i++) {
@@ -799,7 +892,11 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
         const tl = tiles[i];
         if (tl.hit || tl.missed) continue;
         const dt = tl.t - posMs;
-        if (dt < -190) { tl.missed = true; missedAny = true; continue; }
+        if (dt < -190) {
+          tl.missed = true; missedAny = true;
+          accPtsRef.current.total += 100;
+          continue;
+        }
         if (dt <= travelMs) {
           const progress = (travelMs - dt) / travelMs;
           active.push({ ...tl, yPct: progress * hitLinePct });
@@ -811,19 +908,169 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
         }
         if (dt > travelMs + 300) break;
       }
-      if (missedAny) { comboRef.current = 0; setCombo(0); setJudge('MISS'); }
+      if (missedAny) {
+        comboRef.current = 0; setCombo(0); setJudge('MISS');
+        setAcc(accPtsRef.current.total > 0 ? Math.round((accPtsRef.current.earned / accPtsRef.current.total) * 1000) / 10 : 100);
+      }
       setVisibleTiles(active);
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [open, loading]);
+  }, [open, loading, gameMode]);
+
+  // osu! 60 FPS Canvas loop
+  useEffect(() => {
+    if (!open || loading || gameMode !== 'osu') return;
+    let raf = 0;
+
+    const tick = () => {
+      const cvs = osuCanvasRef.current;
+      const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
+      const nodes = osuNodesRef.current;
+      if (posMs < prevPosRef.current - 1500) {
+        for (let i = 0; i < nodes.length; i++) {
+          if (nodes[i].t >= posMs + 400) { nodes[i].hit = false; nodes[i].missed = false; }
+        }
+      }
+      prevPosRef.current = posMs;
+      setIsPlaying(Boolean(window.state?.isPlaying));
+
+      if (cvs) {
+        const rect = cvs.getBoundingClientRect();
+        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const tw = Math.max(1, Math.round(rect.width * dpr));
+        const th = Math.max(1, Math.round(rect.height * dpr));
+        if (cvs.width !== tw || cvs.height !== th) { cvs.width = tw; cvs.height = th; }
+        const ctx = cvs.getContext('2d');
+        if (ctx) {
+          ctx.save();
+          ctx.scale(dpr, dpr);
+          const W = rect.width;
+          const H = rect.height;
+          ctx.clearRect(0, 0, W, H);
+
+          const padX = 48, padY = 48;
+          const uw = Math.max(40, W - padX * 2);
+          const uh = Math.max(40, H - padY * 2);
+          const toXY = (n: OsuNode) => ({ x: padX + n.nx * uw, y: padY + n.ny * uh });
+
+          let missedAny = false;
+          const visible: OsuNode[] = [];
+          for (let i = 0; i < nodes.length; i++) {
+            const nd = nodes[i];
+            if (nd.hit || nd.missed) continue;
+            const dt = nd.t - posMs;
+            if (dt < -240) {
+              nd.missed = true;
+              missedAny = true;
+              accPtsRef.current.total += 300;
+              const p = toXY(nd);
+              osuBurstsRef.current.push({ x: p.x, y: p.y, label: 'MISS', color: '#fb7185', born: performance.now() });
+              continue;
+            }
+            if (dt <= osuApproachMs) visible.push(nd);
+            if (dt > osuApproachMs + 250) break;
+          }
+          if (missedAny) {
+            comboRef.current = 0; setCombo(0); setJudge('MISS');
+            setAcc(accPtsRef.current.total > 0 ? Math.round((accPtsRef.current.earned / accPtsRef.current.total) * 1000) / 10 : 100);
+          }
+
+          // Follow-point dotted lines between upcoming visible circles
+          for (let i = 0; i < visible.length - 1; i++) {
+            const p0 = toXY(visible[i]);
+            const p1 = toXY(visible[i + 1]);
+            ctx.save();
+            ctx.setLineDash([4, 8]);
+            ctx.strokeStyle = 'rgba(255,255,255,0.22)';
+            ctx.lineWidth = 2;
+            ctx.beginPath();
+            ctx.moveTo(p0.x, p0.y);
+            ctx.lineTo(p1.x, p1.y);
+            ctx.stroke();
+            ctx.restore();
+          }
+
+          // Draw circles in reverse so earliest circle sits on top
+          for (let i = visible.length - 1; i >= 0; i--) {
+            const nd = visible[i];
+            const dt = nd.t - posMs;
+            const { x, y } = toXY(nd);
+            const R = nd.isKick ? 34 : 30;
+            const alpha = Math.max(0.18, Math.min(1, (osuApproachMs - dt) / 280));
+
+            ctx.save();
+            ctx.globalAlpha = alpha;
+
+            // Approach circle
+            if (dt > 0) {
+              const appR = R * (1 + (dt / osuApproachMs) * 1.9);
+              ctx.strokeStyle = nd.color;
+              ctx.lineWidth = 3;
+              ctx.beginPath();
+              ctx.arc(x, y, appR, 0, Math.PI * 2);
+              ctx.stroke();
+            }
+
+            // Glass circle fill
+            const grd = ctx.createRadialGradient(x - R * 0.25, y - R * 0.25, 4, x, y, R);
+            grd.addColorStop(0, nd.color + 'cc');
+            grd.addColorStop(1, nd.color + '55');
+            ctx.fillStyle = grd;
+            ctx.beginPath();
+            ctx.arc(x, y, R, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Crisp outer border
+            ctx.strokeStyle = 'rgba(255,255,255,0.92)';
+            ctx.lineWidth = 3.5;
+            ctx.beginPath();
+            ctx.arc(x, y, R, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Combo number
+            ctx.fillStyle = '#ffffff';
+            ctx.font = '800 18px system-ui, -apple-system, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(String(nd.num), x, y + 1);
+            ctx.restore();
+          }
+
+          // Floating hit bursts
+          const nowT = performance.now();
+          osuBurstsRef.current = osuBurstsRef.current.filter(b => nowT - b.born < 420);
+          for (const b of osuBurstsRef.current) {
+            const p = (nowT - b.born) / 420;
+            ctx.save();
+            ctx.globalAlpha = 1 - p;
+            ctx.strokeStyle = b.color;
+            ctx.lineWidth = 2.5;
+            ctx.beginPath();
+            ctx.arc(b.x, b.y, 28 + p * 26, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.fillStyle = b.color;
+            ctx.font = '900 16px system-ui, -apple-system, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(b.label, b.x, b.y - 10 - p * 18);
+            ctx.restore();
+          }
+
+          ctx.restore();
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [open, loading, gameMode]);
 
   const handleLaneTap = (lane: number) => {
     setLaneFlash(prev => prev.map((v, i) => (i === lane ? Date.now() : v)));
     setTimeout(() => setLaneFlash(prev => prev.map((v, i) => (i === lane ? 0 : v))), 120);
 
-    const posMs = (window.__pmRealTimeSec?.() || 0) * 1000;
+    const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
     const tiles = tilesRef.current;
     let best: GameTile | null = null;
     let bestAbs = 9999;
@@ -832,22 +1079,79 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
       const tl = tiles[i];
       if (tl.hit || tl.missed || tl.lane !== lane) continue;
       const absDt = Math.abs(tl.t - posMs);
-      if (absDt <= 185 && absDt < bestAbs) { bestAbs = absDt; best = tl; }
+      if (absDt <= 190 && absDt < bestAbs) { bestAbs = absDt; best = tl; }
       if (tl.t - posMs > 300) break;
     }
     if (!best) return;
     best.hit = true;
-    let pts = 40, lbl = 'GOOD';
-    if (bestAbs <= 60) { pts = 100; lbl = 'PERFECT!'; }
-    else if (bestAbs <= 120) { pts = 70; lbl = 'GREAT'; }
+    let pts = 40, lbl = 'GOOD', accEarn = 50;
+    if (bestAbs <= 65) { pts = 100; lbl = 'PERFECT!'; accEarn = 100; }
+    else if (bestAbs <= 125) { pts = 70; lbl = 'GREAT'; accEarn = 80; }
 
+    accPtsRef.current.earned += accEarn;
+    accPtsRef.current.total += 100;
     const nextCombo = comboRef.current + 1;
     const mult = nextCombo >= 30 ? 4 : nextCombo >= 15 ? 3 : nextCombo >= 5 ? 2 : 1;
     comboRef.current = nextCombo;
     scoreRef.current += pts * mult;
     setCombo(nextCombo);
     setScore(scoreRef.current);
+    setAcc(Math.round((accPtsRef.current.earned / accPtsRef.current.total) * 1000) / 10);
     setJudge(lbl);
+    try { (navigator as any).vibrate?.(10); } catch {}
+  };
+
+  const handleOsuPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    e.preventDefault();
+    const cvs = osuCanvasRef.current;
+    if (!cvs) return;
+    const rect = cvs.getBoundingClientRect();
+    const tx = e.clientX - rect.left;
+    const ty = e.clientY - rect.top;
+    const padX = 48, padY = 48;
+    const uw = Math.max(40, rect.width - padX * 2);
+    const uh = Math.max(40, rect.height - padY * 2);
+
+    const posMs = (window.__pmSyncedTimeSec?.() ?? (window.__pmRealTimeSec?.() || 0)) * 1000;
+    const nodes = osuNodesRef.current;
+    let best: OsuNode | null = null;
+    let bestDist = 9999;
+
+    for (let i = 0; i < nodes.length; i++) {
+      const nd = nodes[i];
+      if (nd.hit || nd.missed) continue;
+      const dt = nd.t - posMs;
+      if (dt > osuApproachMs) break;
+      if (Math.abs(dt) <= 245) {
+        const cx = padX + nd.nx * uw;
+        const cy = padY + nd.ny * uh;
+        const dist = Math.hypot(tx - cx, ty - cy);
+        if (dist <= 58) {
+          best = nd; bestDist = dist; break;
+        }
+      }
+    }
+    if (!best) return;
+    best.hit = true;
+    const absDt = Math.abs(best.t - posMs);
+    let pts = 50, lbl = '50', col = '#fbbf24';
+    if (absDt <= 90 && bestDist <= 46) { pts = 300; lbl = '300'; col = '#38bdf8'; }
+    else if (absDt <= 165) { pts = 100; lbl = '100'; col = '#34d399'; }
+
+    const cx = padX + best.nx * uw;
+    const cy = padY + best.ny * uh;
+    osuBurstsRef.current.push({ x: cx, y: cy, label: lbl, color: col, born: performance.now() });
+
+    accPtsRef.current.earned += pts;
+    accPtsRef.current.total += 300;
+    const nextCombo = comboRef.current + 1;
+    const mult = nextCombo >= 30 ? 4 : nextCombo >= 15 ? 3 : nextCombo >= 5 ? 2 : 1;
+    comboRef.current = nextCombo;
+    scoreRef.current += pts * mult;
+    setCombo(nextCombo);
+    setScore(scoreRef.current);
+    setAcc(Math.round((accPtsRef.current.earned / accPtsRef.current.total) * 1000) / 10);
+    setJudge(lbl === '300' ? 'PERFECT!' : lbl);
     try { (navigator as any).vibrate?.(10); } catch {}
   };
 
@@ -856,28 +1160,41 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
 
   return createPortal(
     <div className="fixed inset-0 flex flex-col text-white select-none" style={{ zIndex: 2147482600, background: 'radial-gradient(circle at 20% 10%, rgba(255, 46, 76, 0.25), transparent 46%), radial-gradient(circle at 80% 85%, rgba(56, 189, 248, 0.20), transparent 46%), #06070a' }}>
-      <div className="flex items-center justify-between px-4 pb-3 pt-[max(12px,env(safe-area-inset-top))] border-b border-white/10">
-        <GlassButton aria-label="Back" size="sm" material="clear" className="!h-9 !w-9 !px-0 !bg-white/10 !border-white/20 !text-white" onClick={() => setOpen(false)}>
+      <div className="flex items-center justify-between gap-2 px-4 pb-2.5 pt-[max(12px,env(safe-area-inset-top))] border-b border-white/10">
+        <GlassButton aria-label="Back" size="sm" material="clear" className="!h-9 !w-9 !px-0 !bg-white/10 !border-white/20 !text-white shrink-0" onClick={() => setOpen(false)}>
           <ArrowLeft size={17} />
         </GlassButton>
-        <div className="text-center min-w-0 px-2 flex-1">
-          <div className="text-[14px] font-extrabold truncate">Piano Tiles · {beatsInfo.trackTitle}</div>
-          <div className="text-[11px] text-white/60">{beatsInfo.bpm.toFixed(0)} BPM · {beatsInfo.totalBeats} {isEn ? 'kicks/beats' : 'uderzeń'}</div>
+        <div className="flex-1 max-w-[210px]">
+          <GlassTabs
+            aria-label="Game"
+            size="sm"
+            value={gameMode}
+            onValueChange={(v: string) => switchMode(v === 'osu' ? 'osu' : 'piano')}
+            className="w-full bg-zinc-900/80 text-white border border-white/15 [&_button]:flex-1 [&_button]:justify-center [&_button]:text-white/75"
+            highlightClassName="!bg-white/22 !text-white"
+            options={[{ value: 'piano', label: 'Piano Tiles' }, { value: 'osu', label: 'osu!' }]}
+          />
         </div>
-        <GlassButton size="sm" material="clear" className="!h-9 !px-3 !bg-white/10 !border-white/20 !text-white text-xs font-bold" onClick={() => window.togglePlay?.()}>
-          {isPlaying ? (isEn ? 'Pause' : 'Pauza') : (isEn ? 'Play' : 'Graj')}
-        </GlassButton>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <GlassButton size="sm" material="clear" className="!h-9 !px-2.5 !bg-white/10 !border-white/20 !text-white text-xs font-bold" onClick={() => window.openAudioSyncModal?.()}>
+            {`${window.__getAudioOffsetMs?.() || 0}ms`}
+          </GlassButton>
+          <GlassButton size="sm" material="clear" className="!h-9 !px-2.5 !bg-white/10 !border-white/20 !text-white text-xs font-bold" onClick={() => window.togglePlay?.()}>
+            {isPlaying ? (isEn ? 'Pause' : 'Pauza') : (isEn ? 'Play' : 'Graj')}
+          </GlassButton>
+        </div>
       </div>
 
-      <div className="flex items-center justify-between px-5 py-2.5 bg-white/5 border-b border-white/10">
+      <div className="flex items-center justify-between px-5 py-2 bg-white/5 border-b border-white/10">
         <div>
-          <div className="text-[10px] uppercase tracking-wider text-white/50">{isEn ? 'Score' : 'Wynik'}</div>
-          <div className="text-[22px] font-black tabular-nums leading-none">{score}</div>
+          <div className="text-[10px] uppercase tracking-wider text-white/50 truncate max-w-[120px]">{beatsInfo.trackTitle}</div>
+          <div className="text-[21px] font-black tabular-nums leading-none">{score}</div>
         </div>
         <div className="text-center">
-          <div className={`text-[15px] font-black tracking-wide transition-transform ${judge === 'PERFECT!' ? 'text-emerald-300 scale-110' : judge === 'MISS' ? 'text-rose-400' : 'text-amber-300'}`}>
-            {judge || (isEn ? 'TAP ON BEAT!' : 'KLIKAJ W RYTM KICKA!')}
+          <div className={`text-[14px] font-black tracking-wide transition-transform ${judge === 'PERFECT!' ? 'text-emerald-300 scale-110' : judge === 'MISS' ? 'text-rose-400' : 'text-amber-300'}`}>
+            {judge || (gameMode === 'osu' ? (isEn ? 'TAP CIRCLES!' : 'KLIKAJ KÓŁKA!') : (isEn ? 'TAP ON BEAT!' : 'KLIKAJ W RYTM!'))}
           </div>
+          <div className="text-[10.5px] text-white/55 tabular-nums">{beatsInfo.bpm.toFixed(0)} BPM · {acc.toFixed(1)}%</div>
         </div>
         <div className="text-right">
           <div className="text-[10px] uppercase tracking-wider text-white/50">Combo</div>
@@ -892,7 +1209,7 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
             <div className="text-[15px] font-bold">{isEn ? 'Analyzing kick & bass hits in audio...' : 'Analiza uderzeń kicka i basu w audio...'}</div>
             <div className="text-[12px] text-white/55">{isEn ? 'Building exact millisecond rhythm map' : 'Wyznaczanie dokładnych milisekund uderzeń'}</div>
           </div>
-        ) : (
+        ) : gameMode === 'piano' ? (
           <div className="grid grid-cols-4 h-full w-full relative">
             {[0, 1, 2, 3].map((lane) => (
               <div key={lane} onPointerDown={(e) => { e.preventDefault(); handleLaneTap(lane); }} className={`relative h-full border-r last:border-r-0 border-white/10 transition-colors duration-75 touch-none ${laneFlash[lane] ? 'bg-white/15' : 'bg-transparent'}`} />
@@ -909,10 +1226,214 @@ const PianoTilesHost = memo(function PianoTilesHost({ lang }: { lang: string }) 
             })}
             <div className={`absolute left-0 right-0 h-[5px] pointer-events-none transition-all duration-75 ${kickPulse ? 'bg-rose-400 shadow-[0_0_24px_rgba(255,46,76,0.95)] scale-y-150' : 'bg-white/45 shadow-[0_0_12px_rgba(255,255,255,0.4)]'}`} style={{ top: `${hitLinePct}%` }} />
           </div>
+        ) : (
+          <canvas ref={osuCanvasRef} onPointerDown={handleOsuPointerDown} className="w-full h-full block touch-none" />
         )}
       </div>
     </div>,
     document.body
+  );
+});
+
+const AudioSyncHost = memo(function AudioSyncHost({ lang }: { lang: string }) {
+  const isEn = lang === 'en';
+  const [open, setOpen] = useState<boolean>(false);
+  const [offsetMs, setOffsetMs] = useState<number>(() => window.__getAudioOffsetMs?.() || 0);
+  const [metroOn, setMetroOn] = useState<boolean>(false);
+  const [beatFlash, setBeatFlash] = useState<boolean>(false);
+  const [tapStats, setTapStats] = useState<{ samples: number[]; avg: number | null }>({ samples: [], avg: null });
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const beatTimesRef = useRef<number[]>([]);
+  const metroTimerRef = useRef<any>(null);
+
+  useEffect(() => {
+    window.openAudioSyncModal = () => {
+      setOffsetMs(window.__getAudioOffsetMs?.() || 0);
+      setTapStats({ samples: [], avg: null });
+      setOpen(true);
+    };
+  }, []);
+
+  const saveOffset = useCallback((val: number) => {
+    const clamped = Math.max(-300, Math.min(1500, Math.round(val)));
+    setOffsetMs(clamped);
+    localStorage.setItem('pm_audio_offset_ms', String(clamped));
+    window.dispatchEvent(new CustomEvent('pm-audio-offset-changed', { detail: clamped }));
+  }, []);
+
+  // Podglad pulsu na zywo ze zsynchronizowanym czasem aktualnego utworu
+  useEffect(() => {
+    if (!open || metroOn) return;
+    let raf = 0;
+    let lastFlash = 0;
+    const tick = () => {
+      const tb = window.__pmTrackBeats;
+      const isPlay = Boolean(window.state?.isPlaying);
+      if (isPlay && Array.isArray(tb?.beats) && tb.beats.length > 0) {
+        const posMs = (window.__pmSyncedTimeSec?.() ?? 0) * 1000;
+        for (let i = 0; i < tb.beats.length; i++) {
+          const dt = Math.abs(posMs - tb.beats[i].t);
+          if (dt <= 45 && Date.now() - lastFlash > 180) {
+            lastFlash = Date.now();
+            setBeatFlash(true);
+            setTimeout(() => setBeatFlash(false), 120);
+            break;
+          }
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [open, metroOn]);
+
+  // Metronom 120 BPM (co 500 ms) do kalibracji sluchawek Bluetooth
+  useEffect(() => {
+    if (!open || !metroOn) {
+      clearInterval(metroTimerRef.current);
+      if (audioCtxRef.current) { try { audioCtxRef.current.close(); } catch {} audioCtxRef.current = null; }
+      return;
+    }
+    const AC = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    audioCtxRef.current = ctx;
+    beatTimesRef.current = [];
+    let nextAudioT = ctx.currentTime + 0.15;
+
+    const scheduleClicks = () => {
+      while (nextAudioT < ctx.currentTime + 0.8) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'triangle';
+        osc.frequency.setValueAtTime(980, nextAudioT);
+        osc.frequency.exponentialRampToValueAtTime(180, nextAudioT + 0.045);
+        gain.gain.setValueAtTime(0.45, nextAudioT);
+        gain.gain.exponentialRampToValueAtTime(0.001, nextAudioT + 0.06);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(nextAudioT);
+        osc.stop(nextAudioT + 0.07);
+
+        const perfAtBeat = performance.now() + Math.max(0, (nextAudioT - ctx.currentTime) * 1000);
+        beatTimesRef.current.push(perfAtBeat);
+        if (beatTimesRef.current.length > 24) beatTimesRef.current.shift();
+
+        const delayMs = Math.max(0, (nextAudioT - ctx.currentTime) * 1000);
+        setTimeout(() => {
+          setBeatFlash(true);
+          setTimeout(() => setBeatFlash(false), 110);
+        }, delayMs);
+
+        nextAudioT += 0.5;
+      }
+    };
+    scheduleClicks();
+    metroTimerRef.current = setInterval(scheduleClicks, 120);
+    return () => {
+      clearInterval(metroTimerRef.current);
+      try { ctx.close(); } catch {}
+      audioCtxRef.current = null;
+    };
+  }, [open, metroOn]);
+
+  const handleMetroTap = () => {
+    if (!metroOn) { setMetroOn(true); return; }
+    const now = performance.now();
+    const beats = beatTimesRef.current;
+    if (!beats.length) return;
+    // Znajdz najblizszy zaplanowany beat (w zakresie -120ms..+480ms, bo BT opoznia dzwiek)
+    let bestDiff = 9999;
+    for (const bt of beats) {
+      const diff = now - bt;
+      if (diff >= -120 && diff <= 480 && Math.abs(diff) < Math.abs(bestDiff)) {
+        bestDiff = diff;
+      }
+    }
+    if (Math.abs(bestDiff) > 500) return;
+    setTapStats(prev => {
+      const next = [...prev.samples.slice(-5), Math.round(bestDiff)];
+      const avg = Math.round(next.reduce((a, b) => a + b, 0) / next.length);
+      return { samples: next, avg };
+    });
+  };
+
+  if (!open) return null;
+
+  return (
+    <GlassDialog open={open} onOpenChange={(v: boolean) => { if (!v) setMetroOn(false); setOpen(v); }}>
+      <GlassDialogContent className="text-white max-h-[86dvh] overflow-y-auto" style={{ zIndex: 2147482900 }}>
+        <GlassDialogTitle>{isEn ? 'Audio Delay Sync (Bluetooth / EQ)' : 'Synchronizacja opóźnienia (Bluetooth / EQ)'}</GlassDialogTitle>
+        <div className="flex flex-col gap-3.5 text-white">
+          <div className="text-[12px] text-white/70 leading-relaxed">
+            {isEn
+              ? 'If Bluetooth headphones or DSP equalizers (ViPER4Android) delay the sound, increase this offset so games and the visualizer wait for what you actually hear.'
+              : 'Jeśli słuchawki Bluetooth lub korektor (ViPER4Android) opóźniają dźwięk, zwiększ przesunięcie na plus (+), aby gry i wizualizator czekały dokładnie na dźwięk w słuchawkach.'}
+          </div>
+
+          <div className="flex items-center justify-between px-3 py-2.5 rounded-2xl bg-white/8 border border-white/15">
+            <div className="flex items-center gap-3">
+              <div className={`w-6 h-6 rounded-full transition-all duration-100 ${beatFlash ? 'bg-rose-400 scale-125 shadow-[0_0_18px_rgba(255,46,76,0.95)]' : 'bg-white/25'}`} />
+              <div className="text-[12px] font-semibold text-white/80">
+                {metroOn ? (isEn ? 'Metronome 120 BPM' : 'Metronom 120 BPM') : (isEn ? 'Live beat pulse preview' : 'Podgląd pulsu utworu')}
+              </div>
+            </div>
+            <div className="text-[18px] font-black text-emerald-300 tabular-nums">{offsetMs >= 0 ? `+${offsetMs}` : offsetMs} ms</div>
+          </div>
+
+          <div className="w-full py-1" onTouchStart={(e) => e.stopPropagation()}>
+            <RangeSlider min={-300} max={1500} step={10} value={offsetMs} label="" showValue={false} theme="dark" color="#34d399" size="md" onChange={saveOffset} />
+          </div>
+
+          <div className="grid grid-cols-5 gap-1.5">
+            {[-50, -10, 0, 10, 50].map((d) => (
+              <GlassButton key={d} size="sm" material="clear" className="!h-8 !px-0 !bg-white/10 !border-white/15 !text-white text-xs font-bold" onClick={() => (d === 0 ? saveOffset(0) : saveOffset(offsetMs + d))}>
+                {d === 0 ? '0 ms' : (d > 0 ? `+${d}` : String(d))}
+              </GlassButton>
+            ))}
+          </div>
+
+          <div className="flex flex-wrap gap-1.5">
+            {[200, 400, 650, 900, 1100].map((p) => (
+              <button key={p} type="button" onClick={() => saveOffset(p)} className={`px-2.5 py-1 rounded-full border text-[11px] font-bold ${offsetMs === p ? 'bg-emerald-500/35 border-emerald-400 text-white' : 'bg-white/8 border-white/15 text-white/75'}`}>
+                +{p} ms
+              </button>
+            ))}
+          </div>
+
+          <div className="rounded-2xl bg-white/6 border border-white/12 p-3 flex flex-col gap-2.5">
+            <div className="flex items-center justify-between">
+              <span className="text-[12.5px] font-bold">{isEn ? 'Tap Calibration' : 'Kalibracja kliknięciem'}</span>
+              <GlassButton size="sm" material="tinted" className={`!h-7 !px-3 text-[11px] font-bold ${metroOn ? '!bg-rose-500/35 !border-rose-400' : '!bg-white/15'}`} onClick={() => setMetroOn(v => !v)}>
+                {metroOn ? (isEn ? 'Stop' : 'Stop') : (isEn ? 'Start click' : 'Włącz klik')}
+              </GlassButton>
+            </div>
+            <button
+              type="button"
+              onPointerDown={(e) => { e.preventDefault(); handleMetroTap(); }}
+              className="w-full h-12 rounded-2xl border border-white/25 bg-gradient-to-r from-sky-500/25 to-emerald-500/25 active:scale-95 transition-transform font-extrabold text-[13px] text-white"
+            >
+              {metroOn ? (isEn ? 'TAP WHEN YOU HEAR THE CLICK' : 'STUKNIJ GDY USŁYSZYSZ DŹWIĘK') : (isEn ? 'START METRONOME TEST' : 'URUCHOM TEST METRONOMU')}
+            </button>
+            {tapStats.avg !== null && (
+              <div className="flex items-center justify-between gap-2 text-[12px]">
+                <span className="text-white/75">
+                  {isEn ? `Measured (${tapStats.samples.length}): ` : `Zmierzono (${tapStats.samples.length}): `}
+                  <strong className="text-emerald-300">{tapStats.avg} ms</strong>
+                </span>
+                <GlassButton size="sm" material="tinted" className="!h-7 !px-3 !bg-emerald-500/35 !border-emerald-400 !text-white text-xs font-bold" onClick={() => { saveOffset(tapStats.avg || 0); setMetroOn(false); window.showToast?.((isEn ? 'Synced: ' : 'Zsynchronizowano: ') + `${tapStats.avg} ms`); }}>
+                  {isEn ? 'Apply' : 'Zastosuj'}
+                </GlassButton>
+              </div>
+            )}
+          </div>
+        </div>
+        <GlassDialogFooter>
+          <GlassDialogClose variant="solid" onClick={() => setMetroOn(false)}>{isEn ? 'Done' : 'Gotowe'}</GlassDialogClose>
+        </GlassDialogFooter>
+      </GlassDialogContent>
+    </GlassDialog>
   );
 });
 
@@ -1499,6 +2020,7 @@ const ProfileHeaderHost = memo(function ProfileHeaderHost({ lang, setLang }: { l
   const [mountEl, setMountEl] = useState<HTMLElement | null>(null);
   const [menuOpen, setMenuOpen] = useState<boolean>(false);
   const [ytHistLinked, setYtHistLinked] = useState<boolean>(false);
+  const [audioOffMs, setAudioOffMs] = useState<number>(() => window.__getAudioOffsetMs?.() || 0);
 
   useEffect(() => {
     const ensureMount = () => {
@@ -1521,6 +2043,7 @@ const ProfileHeaderHost = memo(function ProfileHeaderHost({ lang, setLang }: { l
       setAuthSig(prev => prev === nextSig ? prev : nextSig);
       const ck = window.PulseNative?.getYtCookies?.() || '';
       setYtHistLinked(ck.includes('SAPISID'));
+      setAudioOffMs(window.__getAudioOffsetMs?.() || 0);
     };
     sync();
     const t = setInterval(sync, 600);
@@ -1576,6 +2099,10 @@ const ProfileHeaderHost = memo(function ProfileHeaderHost({ lang, setLang }: { l
             <span>{ytHistLinked ? (isEn ? 'YT Music History: Active' : 'Historia YT Music: Aktywna') : (isEn ? 'Connect YT Music History' : 'Połącz historię YT Music')}</span>
           </GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => (window as any).openAnalysisSheet?.()}>{ActivityIcon}<span>{isEn ? 'AI Analysis' : 'Analiza AI'}</span></GlassDropdownMenuItem>
+                    <GlassDropdownMenuItem onSelect={() => window.openAudioSyncModal?.()}>
+            <RefreshCw />
+            <span>{isEn ? `Audio Delay Sync (${audioOffMs} ms)` : `Synchronizacja opóźnienia (${audioOffMs} ms)`}</span>
+          </GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => window.openConfigModal?.()}><Settings /><span>{isEn ? 'Settings & API' : 'Ustawienia'}</span></GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => setLang(isEn ? 'pl' : 'en')}><Globe /><span>{isEn ? 'Language: English → PL' : 'Język: Polski → EN'}</span></GlassDropdownMenuItem>
           <GlassDropdownMenuItem onSelect={() => (window as any).openWelcomeScreen?.()}><Sparkles /><span>{isEn ? 'Welcome screen' : 'Ekran powitania'}</span></GlassDropdownMenuItem>
@@ -1917,7 +2444,8 @@ function LiquidGlassShell() {
     <>
       <HostErrorBoundary name="Welcome"><WelcomeScreenHost lang={lang} setLang={setLang} /></HostErrorBoundary>
       <HostErrorBoundary name="Analysis"><AnalysisSheetHost lang={lang} /></HostErrorBoundary>
-      <HostErrorBoundary name="PianoTiles"><PianoTilesHost lang={lang} /></HostErrorBoundary>
+      <HostErrorBoundary name="Games"><GamesHost lang={lang} /></HostErrorBoundary>
+      <HostErrorBoundary name="AudioSync"><AudioSyncHost lang={lang} /></HostErrorBoundary>
       <HostErrorBoundary name="HomeMoods"><HomeMoodsHost lang={lang} /></HostErrorBoundary>
       <HostErrorBoundary name="BackHeader"><BackHeaderHost lang={lang} /></HostErrorBoundary>
       <HostErrorBoundary name="ProfileHeader"><ProfileHeaderHost lang={lang} setLang={setLang} /></HostErrorBoundary>
