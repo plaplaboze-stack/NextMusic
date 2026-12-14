@@ -1702,7 +1702,7 @@ body { background-image: none !important; background-color: #07070a !important; 
 
   window.onYouTubeIframeAPIReady = function () {
     if (ytPlayer) return;
-    ytPlayer = window.ytPlayer = new YT.Player('yt-player-frame', {
+    ytPlayer = window.ytPlayer = window.ytPlayer = new YT.Player('yt-player-frame', {
       height: '135', width: '240',
       playerVars: { autoplay: 0, controls: 1, playsinline: 1, modestbranding: 1, rel: 0 },
       events: {
