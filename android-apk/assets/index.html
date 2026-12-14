@@ -1885,6 +1885,64 @@ body { background-image: none !important; background-color: #07070a !important; 
     if (map[ref]?.[i]) addToQueue(map[ref][i]);
   };
 
+  window.refreshQuickPicks = async function () {
+    const __t = window.__t || ((a) => a);
+    const mood = window.__activeHomeMood || 'Wszystko';
+    const moodPrompts = {
+      'Wszystko': '',
+      'Relaks': 'relaks spokojnie wolniej chill ambient',
+      'Energia': 'energia mocniej szybciej dance club',
+      'Focus': 'focus spokojniej bez wokalu instrumental',
+      'Synthwave': 'synthwave retro electro night',
+      'Workout': 'workout energia mocniej szybciej bas'
+    };
+    const shownIds = (state.quickPicks || []).map(t => t.id).filter(Boolean);
+    const seedPool = (window.__baseQuickPicks?.length ? window.__baseQuickPicks : state.likedTracks) || [];
+    const randSeed = seedPool.length ? seedPool[Math.floor(Math.random() * seedPool.length)] : null;
+    let fresh = [];
+    try {
+      const res = await fetch('/api/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mood,
+          prompt: moodPrompts[mood] || '',
+          current_id: randSeed?.id || '',
+          current_artist: randSeed?.artist || '',
+          recent_ids: shownIds,
+          discovery: state.aiSettings?.discovery ?? 45,
+          energy: state.aiSettings?.energy ?? 65,
+          bpm_match: state.aiSettings?.bpmMatch ?? 80,
+          jitter: 0.14,
+          lang: window.__getLang?.() || 'pl',
+          limit: 24
+        })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        fresh = d.tracks || [];
+      }
+    } catch {}
+    if (fresh.length < 9) {
+      const map = new Map();
+      [...fresh, ...(window.__baseQuickPicks || []), ...(state.likedTracks || []), ...DEMO_TRACKS].forEach(t => {
+        if (t?.id && !map.has(t.id)) map.set(t.id, t);
+      });
+      const pool = Array.from(map.values());
+      for (let i = pool.length - 1; i > 0; i--) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [pool[i], pool[j]] = [pool[j], pool[i]];
+      }
+      fresh = pool;
+    }
+    if (fresh.length) {
+      state.quickPicks = fresh.slice(0, 18);
+      if (fresh.length > 18) window.__setHomeMixTracks?.(fresh.slice(18, 24));
+      render();
+      showToast(__t('Odświeżono Szybki wybór', 'Quick picks refreshed'));
+    }
+  };
+
   function setupSpeedDialPagination() {
     const track = document.getElementById('speed-dial-track');
     const dotsBox = document.getElementById('speed-dial-dots');
@@ -1934,8 +1992,12 @@ body { background-image: none !important; background-color: #07070a !important; 
           </div>` : ''}
         <div class="chips-row">${['Wszystko', 'Relaks', 'Energia', 'Focus', 'Synthwave', 'Workout'].map((m) => `<button class="chip ios27-pill ${(window.__activeHomeMood||'Wszystko')===m?'active':''}" onclick="selectHomeMood('${m}')">${isEn ? (window.__MOOD_EN?.[m] || m) : m}</button>`).join('')}</div>
 
-        <div class="section-header" style="margin-top:8px">
+        <div class="section-header" style="margin-top:8px;align-items:center">
           <div class="section-title">${__t('Szybki wybór', 'Quick picks')}</div>
+          <button class="mini-btn ios27-pill" id="btn-refresh-qp" onclick="refreshQuickPicks()">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M17.65 6.35A7.958 7.958 0 0012 4c-4.42 0-7.99 3.58-7.99 8s3.57 8 7.99 8c3.73 0 6.84-2.55 7.73-6h-2.08A5.99 5.99 0 0112 18c-3.31 0-6-2.69-6-6s2.69-6 6-6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/></svg>
+            ${__t('Odśwież', 'Refresh')}
+          </button>
         </div>
 
         <div class="speed-dial-track" id="speed-dial-track">
@@ -2024,9 +2086,16 @@ body { background-image: none !important; background-color: #07070a !important; 
         </div>
 `;
 
-      createIos27Slider(document.getElementById('sl-disc'), { value: state.aiSettings.discovery, onInput: (v) => { state.aiSettings.discovery = v; localStorage.setItem('pm_ai_disc', v); document.getElementById('lbl-disc').textContent = v + '%'; }, onChange: (v) => { window.__onNiszaChanged?.(v); } });
-      createIos27Slider(document.getElementById('sl-eng'), { value: state.aiSettings.energy, onInput: (v) => { state.aiSettings.energy = v; localStorage.setItem('pm_ai_eng', v); document.getElementById('lbl-eng').textContent = v + '%'; } });
-      createIos27Slider(document.getElementById('sl-bpm'), { value: state.aiSettings.bpmMatch, onInput: (v) => { state.aiSettings.bpmMatch = v; localStorage.setItem('pm_ai_bpm', v); document.getElementById('lbl-bpm').textContent = v + '%'; } });
+      const scheduleAiRecalc = () => {
+        clearTimeout(window.__sliderRecalcTimer);
+        window.__sliderRecalcTimer = setTimeout(() => {
+          window.fetchAiRecommendations?.({ replaceAiTail: true, skipTrigger: 'sliders' });
+          window.__onNiszaChanged?.();
+        }, 240);
+      };
+      createIos27Slider(document.getElementById('sl-disc'), { value: state.aiSettings.discovery, onInput: (v) => { state.aiSettings.discovery = v; localStorage.setItem('pm_ai_disc', v); document.getElementById('lbl-disc').textContent = v + '%'; }, onChange: () => scheduleAiRecalc() });
+      createIos27Slider(document.getElementById('sl-eng'), { value: state.aiSettings.energy, onInput: (v) => { state.aiSettings.energy = v; localStorage.setItem('pm_ai_eng', v); document.getElementById('lbl-eng').textContent = v + '%'; }, onChange: () => scheduleAiRecalc() });
+      createIos27Slider(document.getElementById('sl-bpm'), { value: state.aiSettings.bpmMatch, onInput: (v) => { state.aiSettings.bpmMatch = v; localStorage.setItem('pm_ai_bpm', v); document.getElementById('lbl-bpm').textContent = v + '%'; }, onChange: () => scheduleAiRecalc() });
     }
   }
 
