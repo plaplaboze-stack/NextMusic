@@ -409,6 +409,32 @@ public class VectorEngine {
         float d = Math.min(Math.abs(b2 - b1) / b1, Math.min(Math.abs(b2 * 2f - b1) / b1, Math.abs(b2 * 0.5f - b1) / b1));
         return (float) Math.exp(-(d * d) / (2.0 * 0.08 * 0.08));
     }
+    public static float bpmScoreDyn(float b1, float b2, float sigma) {
+        if (b1 <= 0 || b2 <= 0) return 0.5f;
+        float d = Math.min(Math.abs(b2 - b1) / b1, Math.min(Math.abs(b2 * 2f - b1) / b1, Math.abs(b2 * 0.5f - b1) / b1));
+        return (float) Math.exp(-(d * d) / (2.0 * sigma * sigma));
+    }
+    private static float[] midrankNorm(float[] arr, int count, float rawWeight) {
+        float[] out = new float[count];
+        if (count <= 0) return out;
+        if (count == 1) { out[0] = Math.max(0.04f, Math.min(0.96f, arr[0])); return out; }
+        Integer[] idx = new Integer[count];
+        for (int i = 0; i < count; i++) idx[i] = i;
+        Arrays.sort(idx, (a, b) -> Float.compare(arr[a], arr[b]));
+        int i = 0;
+        while (i < count) {
+            int j = i;
+            while (j + 1 < count && Math.abs(arr[idx[j + 1]] - arr[idx[i]]) < 1e-6f) j++;
+            float avgRank = (i + j) * 0.5f / (count - 1);
+            for (int k = i; k <= j; k++) {
+                int ix = idx[k];
+                float raw = Math.max(0f, Math.min(1f, arr[ix]));
+                out[ix] = Math.max(0.02f, Math.min(0.98f, (1f - rawWeight) * avgRank + rawWeight * raw));
+            }
+            i = j + 1;
+        }
+        return out;
+    }
     public static int targetVolume(float loudDb) {
         return (int) Math.max(35, Math.min(100, Math.round(80.0 * Math.pow(10.0, (-14.0 - loudDb) / 40.0))));
     }
@@ -494,10 +520,12 @@ public class VectorEngine {
         int discovery = payload.optInt("discovery", 45);
         int energySlider = payload.optInt("energy", 65);
         int bpmMatch = payload.optInt("bpm_match", 80);
-        int limit = Math.max(1, Math.min(24, payload.optInt("limit", 6)));
+        int limit = Math.max(1, Math.min(30, payload.optInt("limit", 6)));
         String promptText = payload.optString("prompt", "").trim().toLowerCase();
         String mood = payload.optString("mood", "").trim().toLowerCase();
         boolean isEn = "en".equalsIgnoreCase(payload.optString("lang", "pl"));
+        float jitter = (float) payload.optDouble("jitter", 0.0);
+        Random rngJitter = jitter > 0f ? new Random() : null;
 
         int curHour = Calendar.getInstance().get(Calendar.HOUR_OF_DAY);
         String bName = hourBucketName(curHour);
@@ -677,10 +705,11 @@ public class VectorEngine {
         for (float[] anc : sessionAnchors) normVec(anc);
 
         float avgSessEng = sessionEngCnt > 0 ? (sessionEngSum / sessionEngCnt) : 0f;
-        boolean partyOverride = "energia".equals(mood) || "workout".equals(mood) || "synthwave".equals(mood)
+        boolean userCalmSlider = energySlider <= 52 && mood.isEmpty() && engDelta <= 0f;
+        boolean partyOverride = !userCalmSlider && ("energia".equals(mood) || "workout".equals(mood) || "synthwave".equals(mood)
                 || bpmMult > 1.05f || engDelta > 0.10f || energySlider >= 72
                 || (currIdx != null && (energy[currIdx] >= 0.65f || bpm[currIdx] >= 118f))
-                || (sessionEngCnt >= 1 && avgSessEng >= 0.64f);
+                || (sessionEngCnt >= 1 && avgSessEng >= 0.64f));
 
         float[] qTime = new float[dMert]; float timeEngSum = 0; int timeEngCnt = 0;
         if (!partyOverride) {
@@ -823,13 +852,26 @@ public class VectorEngine {
         if (qTim != null) normVec(qTim);
         if (qMu != null) normVec(qMu);
 
-        float baseEng = (energySlider / 100f) + engDelta + trajEngShift + skipEngShift;
-        if (partyOverride && sessionEngCnt > 0) baseEng = Math.max(baseEng, 0.75f * avgSessEng + 0.25f * (energySlider / 100f));
-        else if (timeEngCnt > 0 && promptText.isEmpty() && !partyOverride) baseEng = 0.85f * baseEng + 0.15f * (timeEngSum / timeEngCnt);
+        float baseEng = (energySlider / 100f) + engDelta + trajEngShift * 0.4f + skipEngShift;
+        if (partyOverride && sessionEngCnt > 0 && energySlider >= 65) baseEng = 0.35f * avgSessEng + 0.65f * baseEng;
+        else if (timeEngCnt > 0 && promptText.isEmpty() && !partyOverride && mood.isEmpty()) baseEng = 0.94f * baseEng + 0.06f * (timeEngSum / timeEngCnt);
         if (moodEngTarget >= 0f) baseEng = moodEngTarget;
-        baseEng = Math.max(0.05f, Math.min(0.98f, baseEng));
+        baseEng = Math.max(0.03f, Math.min(0.97f, baseEng));
+
+        float[] eNorm = midrankNorm(energy, n, 0.25f);
+        float[] popNorm = midrankNorm(popularity, n, 0.35f);
+        float engSigma = 0.24f - 0.11f * Math.abs(baseEng - 0.5f) * 2f;
+        float engPoolW = 0.45f + 0.25f * Math.abs(baseEng - 0.5f) * 2f;
+        float bpmSigma = 0.22f - 0.17f * (bpmMatch / 100f);
+        djWeight = (bpmMatch / 100f) * Math.max(cw[4], 0.44f);
+        engWeight = Math.max(cw[5], 0.38f);
+        novWeight = Math.max(cw[6], 0.30f);
+        Integer startPrev = (!transFromId.isEmpty() && !transFromId.equals(rejectedId)) ? idToIdx.get(transFromId) : null;
+        int startPrevIdx = startPrev != null ? startPrev : -1;
 
         float dNorm = discovery / 100f;
+        float knownAff = (float) Math.pow(1.0 - dNorm, 1.25);
+        float nicheAff = (float) Math.pow(dNorm, 1.25);
         float[] audioSim = new float[n], sMertArr = new float[n], sTimArr = new float[n], sRhyArr = new float[n], sMelArr = new float[n], novArr = new float[n], fit = new float[n], rawAudioArr = new float[n], tasteArr = new float[n], discArr = new float[n], fatigueArr = new float[n], repArr = new float[n], sceneArr = new float[n];
         boolean[] allowed = new boolean[n], isNovelTrack = new boolean[n];
 
@@ -888,7 +930,7 @@ public class VectorEngine {
             rawAudioArr[i] = (as / uw) + dspBonus; repArr[i] = repPenalty; sceneArr[i] = metaBonus[i] + sceneBonus;
             audioSim[i] = rawAudioArr[i] + sceneArr[i] - repPenalty;
 
-            float pop = popularity[i];
+            float pop = popNorm[i];
             long pCnt = cr != null ? cr[0] : 0;
             long skipCnt = cr != null ? cr[1] : 0;
             long lastTs = cr != null ? cr[2] : 0;
@@ -915,13 +957,21 @@ public class VectorEngine {
             float novRaw = (1f / (1f + pCnt)) * (1f - 0.5f * pop) * (isSeed[i] ? 0.55f : 1.0f);
             novArr[i] = novRaw;
 
-            float kNiche = dNorm >= 0.5f ? ((dNorm - 0.5f) * 2f) : ((0.5f - dNorm) * 2f);
-            float discSc = dNorm >= 0.5f
-                    ? (novWeight * kNiche * novRaw - 0.20f * kNiche * pop - (isSeed[i] ? 0.20f * kNiche : 0f))
-                    : ((isSeed[i] ? 0.28f * kNiche : 0f) + 0.16f * kNiche * Math.max(0f, tasteSat));
+            float discSc = knownAff * ((isSeed[i] ? 0.34f : 0f) + 0.20f * Math.max(0f, tasteSat))
+                    + nicheAff * (novWeight * novRaw - 0.28f * pop - (isSeed[i] ? 0.26f : 0f));
+
+            float engFitPool = (float) Math.exp(-((eNorm[i] - baseEng) * (eNorm[i] - baseEng)) / (2.0 * engSigma * engSigma));
+            float djPool = 0f;
+            if (startPrevIdx >= 0 && djWeight > 0.01f) {
+                float tbPool = moodBpmTarget > 0 ? moodBpmTarget : (bpm[startPrevIdx] * bpmMult * trajBpmMult);
+                djPool = djWeight * 0.65f * (0.55f * camelotScore(camelot[startPrevIdx], camelot[i]) + 0.45f * bpmScoreDyn(tbPool, bpm[i], bpmSigma));
+            } else if (moodBpmTarget > 0 && djWeight > 0.01f) {
+                djPool = djWeight * 0.65f * bpmScoreDyn(moodBpmTarget, bpm[i], bpmSigma);
+            }
+            float jNoise = rngJitter != null ? (rngJitter.nextFloat() * jitter) : 0f;
 
             tasteArr[i] = 0.14f * tasteSat + ratingBias + rediscovery; discArr[i] = discSc; fatigueArr[i] = fatigue;
-            fit[i] = audioSim[i] + tasteArr[i] + discSc - fatigue;
+            fit[i] = audioSim[i] + tasteArr[i] + discSc + engPoolW * engFitPool + djPool + jNoise - fatigue;
             allowed[i] = fit[i] > -500f;
         }
 
@@ -932,7 +982,7 @@ public class VectorEngine {
 
         List<Integer> candPool = new ArrayList<>();
         Set<Integer> inPool = new HashSet<>();
-        int mainLim = n <= 400 ? n : 140;
+        int mainLim = n <= 400 ? n : 180;
         for (int k = 0; k < n && candPool.size() < mainLim; k++) {
             int ix = order[k];
             if (!allowed[ix]) break;
@@ -964,8 +1014,8 @@ public class VectorEngine {
         boolean isWork = partyOverride || "workout".equals(mood) || "energia".equals(mood) || promptText.contains("workout") || promptText.contains("szyb") || promptText.contains("imprez") || promptText.contains("party");
         float[] activeWave = isWork ? waveWork : (isCalm ? waveNight : waveStd);
 
-        Integer startPrev = (!transFromId.isEmpty() && !transFromId.equals(rejectedId)) ? idToIdx.get(transFromId) : null;
-        int startPrevIdx = startPrev != null ? startPrev : -1;
+        startPrev = (!transFromId.isEmpty() && !transFromId.equals(rejectedId)) ? idToIdx.get(transFromId) : null;
+        startPrevIdx = startPrev != null ? startPrev : -1;
 
         int beamW = 4;
         List<BeamState> beams = new ArrayList<>();
@@ -992,7 +1042,7 @@ public class VectorEngine {
                     if (b.prevIdx >= 0) {
                         float cam = camelotScore(camelot[b.prevIdx], camelot[idx]);
                         float targetBpm = moodBpmTarget > 0 ? moodBpmTarget : (bpm[b.prevIdx] * bpmMult * trajBpmMult);
-                        float bpmS = bpmScore(targetBpm, bpm[idx]);
+                        float bpmS = bpmScoreDyn(targetBpm, bpm[idx], bpmSigma);
                         float djTrans = 0.55f * cam + 0.45f * bpmS;
                         float timCont = tim != null ? dot(tim[b.prevIdx], tim[idx]) : dot(mert[b.prevIdx], mert[idx]);
                         float rhyCont = rhy != null ? dot(rhy[b.prevIdx], rhy[idx]) : dot(mert[b.prevIdx], mert[idx]);
@@ -1004,16 +1054,17 @@ public class VectorEngine {
                         Map<String, Float> mRow = markov.get(pVid);
                         if (mRow != null && mRow.containsKey(cVid)) transSc += mRow.get(cVid);
                     } else if (moodBpmTarget > 0) {
-                        transSc = djWeight * bpmScore(moodBpmTarget, bpm[idx]);
+                        transSc = djWeight * bpmScoreDyn(moodBpmTarget, bpm[idx], bpmSigma);
                     }
 
-                    float engSc = 1f - Math.min(1f, Math.abs(energy[idx] - stepEng) * 1.45f);
+                    float engSc = (float) Math.exp(-((eNorm[idx] - stepEng) * (eNorm[idx] - stepEng)) / (2.0 * engSigma * engSigma));
 
                     float sandwichSc = 0f;
-                    if (dNorm > 0.55f) {
-                        if (b.prevWasNovel && !isNovelTrack[idx]) sandwichSc = 0.08f;
-                        else if (b.prevWasNovel && isNovelTrack[idx]) sandwichSc = -0.07f;
-                        else if (!b.prevWasNovel && isNovelTrack[idx]) sandwichSc = 0.05f;
+                    if (dNorm > 0.40f) {
+                        float sw = Math.min(1f, (dNorm - 0.40f) / 0.60f);
+                        if (b.prevWasNovel && !isNovelTrack[idx]) sandwichSc = 0.08f * sw;
+                        else if (b.prevWasNovel && isNovelTrack[idx]) sandwichSc = -0.07f * sw;
+                        else if (!b.prevWasNovel && isNovelTrack[idx]) sandwichSc = 0.05f * sw;
                     }
 
                     String candArt = metaList.get(idx).optString("artist").toLowerCase().trim();
@@ -1066,8 +1117,8 @@ public class VectorEngine {
             String bpmTxt = Math.round(bpm[bestI]) + " BPM · " + camelot[bestI];
             int simPct = Math.max(50, Math.min(99, Math.round(audioSim[bestI] * 100f)));
             float camPrev = prevForReason >= 0 ? camelotScore(camelot[prevForReason], camelot[bestI]) : 0.5f;
-            float djPrev = prevForReason >= 0 ? (0.55f * camPrev + 0.45f * bpmScore(bpm[prevForReason], bpm[bestI])) : 0.5f;
-            float engFit = 1f - Math.min(1f, Math.abs(energy[bestI] - stepEng) * 1.45f);
+            float djPrev = prevForReason >= 0 ? (0.55f * camPrev + 0.45f * bpmScoreDyn(bpm[prevForReason], bpm[bestI], bpmSigma)) : 0.5f;
+            float engFit = (float) Math.exp(-((eNorm[bestI] - stepEng) * (eNorm[bestI] - stepEng)) / (2.0 * engSigma * engSigma));
 
             String bLabel = !isEn ? bName : ("rano".equals(bName) ? "morning" : ("dzien".equals(bName) ? "day" : ("wieczor".equals(bName) ? "evening" : "night")));
             String reason;
@@ -1082,7 +1133,7 @@ public class VectorEngine {
             double transScWhy = 0.0, bpmPrevWhy = 0.5, markovWhy = 0.0;
             if (prevForReason >= 0) {
                 float tb = moodBpmTarget > 0 ? moodBpmTarget : (bpm[prevForReason] * bpmMult * trajBpmMult);
-                float bsW = bpmScore(tb, bpm[bestI]);
+                float bsW = bpmScoreDyn(tb, bpm[bestI], bpmSigma);
                 bpmPrevWhy = bsW;
                 float djT = 0.55f * camPrev + 0.45f * bsW;
                 float tc = tim != null ? dot(tim[prevForReason], tim[bestI]) : dot(mert[prevForReason], mert[bestI]);
@@ -1094,7 +1145,7 @@ public class VectorEngine {
                 if (mrW != null && mrW.containsKey(vid)) { markovWhy = mrW.get(vid); tsW += markovWhy; }
                 transScWhy = tsW;
             } else if (moodBpmTarget > 0) {
-                bpmPrevWhy = bpmScore(moodBpmTarget, bpm[bestI]);
+                bpmPrevWhy = bpmScoreDyn(moodBpmTarget, bpm[bestI], bpmSigma);
                 transScWhy = djWeight * bpmPrevWhy;
             }
             float mmrPenWhy = 0f;
@@ -1130,7 +1181,7 @@ public class VectorEngine {
                     .put("melody_pct", Math.round(sMelArr[bestI] * 100f))
                     .put("bpm", Math.round(bpm[bestI]))
                     .put("camelot", camelot[bestI])
-                    .put("energy_pct", Math.round(energy[bestI] * 100f))
+                    .put("energy_pct", Math.round(eNorm[bestI] * 100f))
                     .put("target_energy_pct", Math.round(stepEng * 100f))
                     .put("dj_trans", Math.round(transScWhy * 1000.0) / 1000.0)
                     .put("cam_match_pct", Math.round(camPrev * 100f))
