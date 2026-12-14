@@ -31,6 +31,9 @@ public class AppDatabase extends SQLiteOpenHelper {
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS track_crowd_tags (video_id TEXT PRIMARY KEY, tags TEXT DEFAULT '', similar_artists TEXT DEFAULT '', ts INTEGER NOT NULL)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS custom_playlists (id TEXT PRIMARY KEY, title TEXT NOT NULL, description TEXT, privacy TEXT DEFAULT 'private', yt_id TEXT, tracks_json TEXT NOT NULL, ts INTEGER NOT NULL)");
         getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS artist_coplay (artist_a TEXT NOT NULL, artist_b TEXT NOT NULL, weight REAL DEFAULT 1.0, ts INTEGER NOT NULL, PRIMARY KEY (artist_a, artist_b))");
+        getWritableDatabase().execSQL("CREATE TABLE IF NOT EXISTS track_beats_cache (video_id TEXT PRIMARY KEY, bpm REAL, duration_ms INTEGER, beats_json TEXT, spec_b64 TEXT, step_ms INTEGER, ts INTEGER)");
+        try { getWritableDatabase().execSQL("ALTER TABLE events ADD COLUMN rating INTEGER DEFAULT 0"); } catch (Throwable ignored) {}
+        try { getWritableDatabase().execSQL("ALTER TABLE tracks_cache ADD COLUMN user_rating INTEGER DEFAULT 0"); } catch (Throwable ignored) {}
         try { getWritableDatabase().execSQL("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''"); } catch (Throwable ignored) {}
         try { getWritableDatabase().execSQL("ALTER TABLE tracks_cache ADD COLUMN added_ts INTEGER DEFAULT 0"); } catch (Throwable ignored) {}
         try {
@@ -116,6 +119,7 @@ public class AppDatabase extends SQLiteOpenHelper {
         if ("manual_play".equals(evType)) return 4.0;
         if ("search".equals(evType)) return 0.2;
         if ("skip_dislike".equals(evType)) return -3.0;
+        if ("track_rating".equals(evType)) return 0.0;
         return 0.0;
     }
 
@@ -144,8 +148,16 @@ public class AppDatabase extends SQLiteOpenHelper {
         }
         String meta = metaObj.toString();
 
+        int rating = Math.max(0, Math.min(10, p.optInt("rating", 0)));
         double w = eventWeight(evType);
         long cdUntil = "skip_heard".equals(evType) ? (now + 14L * 86400L) : ("skip_dislike".equals(evType) ? (now + 180L * 86400L) : 0);
+        if ("track_rating".equals(evType) && rating >= 1 && rating <= 10) {
+            double[] rMap = {0.0, -4.5, -3.2, -2.0, -1.0, -0.3, 1.5, 2.8, 4.2, 5.8, 7.5};
+            w = rMap[rating];
+            if (rating == 1) cdUntil = now + 180L * 86400L;
+            else if (rating == 2) cdUntil = now + 45L * 86400L;
+            else if (rating == 3) cdUntil = now + 7L * 86400L;
+        }
 
         ContentValues ev = new ContentValues();
         ev.put("ts", now); ev.put("hour", hour); ev.put("event_type", evType);
@@ -153,6 +165,7 @@ public class AppDatabase extends SQLiteOpenHelper {
         ev.put("position_sec", pos); ev.put("duration_sec", dur); ev.put("weight", w);
         ev.put("discovery", disc); ev.put("energy", eng); ev.put("bpm_match", bpm); ev.put("meta", meta);
         ev.put("play_id", playId);
+        ev.put("rating", rating);
         db.insert("events", null, ev);
 
         if (!vid.isEmpty() && !title.isEmpty()) {
@@ -172,7 +185,8 @@ public class AppDatabase extends SQLiteOpenHelper {
             );
         }
         updateClusterWeightsFromEvent(vid, evType);
-        if (("play_start".equals(evType) || "manual_play".equals(evType)) && !artist.isEmpty()) recordArtistCoplay(artist, now);
+        if ("track_rating".equals(evType) && rating > 0 && !vid.isEmpty()) { try { db.execSQL("UPDATE tracks_cache SET user_rating = ? WHERE video_id = ?", new Object[]{rating, vid}); } catch (Throwable ignored) {} }
+        if (("play_start".equals(evType) || "manual_play".equals(evType) || ("track_rating".equals(evType) && rating >= 8)) && !artist.isEmpty()) recordArtistCoplay(artist, now);
         return evType;
     }
 
@@ -659,6 +673,7 @@ public class AppDatabase extends SQLiteOpenHelper {
         else if ("skip_mid".equals(evType)) reward = -0.40;
         else if ("skip_early".equals(evType)) reward = -0.90;
         else if ("skip_dislike".equals(evType)) reward = -1.0;
+        else if ("track_rating".equals(evType)) reward = 0.7;
         else return;
 
         long now = System.currentTimeMillis() / 1000L;
@@ -945,6 +960,52 @@ public class AppDatabase extends SQLiteOpenHelper {
             if (!stale.isEmpty()) deleteTracksByIds(stale);
         } catch (Throwable ignored) {}
         return stale;
+    }
+
+
+    public synchronized JSONObject getTrackBeatsCache(String vid) {
+        if (vid == null || vid.isEmpty()) return null;
+        try {
+            Cursor c = getReadableDatabase().rawQuery("SELECT bpm, duration_ms, beats_json, spec_b64, step_ms FROM track_beats_cache WHERE video_id = ?", new String[]{vid});
+            if (c.moveToFirst()) {
+                JSONObject o = new JSONObject()
+                    .put("id", vid)
+                    .put("bpm", c.getDouble(0))
+                    .put("duration_ms", c.getLong(1))
+                    .put("beats", new JSONArray(c.getString(2)))
+                    .put("spec_b64", c.getString(3))
+                    .put("step_ms", c.getInt(4));
+                c.close();
+                return o;
+            }
+            c.close();
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
+    public synchronized void saveTrackBeatsCache(String vid, JSONObject o) {
+        if (vid == null || o == null || o.optJSONArray("beats") == null) return;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put("video_id", vid);
+            cv.put("bpm", o.optDouble("bpm", 120.0));
+            cv.put("duration_ms", o.optLong("duration_ms", 0L));
+            cv.put("beats_json", o.optJSONArray("beats").toString());
+            cv.put("spec_b64", o.optString("spec_b64", ""));
+            cv.put("step_ms", o.optInt("step_ms", 45));
+            cv.put("ts", System.currentTimeMillis() / 1000L);
+            getWritableDatabase().insertWithOnConflict("track_beats_cache", null, cv, SQLiteDatabase.CONFLICT_REPLACE);
+        } catch (Throwable ignored) {}
+    }
+
+    public synchronized Map<String, Integer> getUserRatingsMap() {
+        Map<String, Integer> m = new HashMap<>();
+        try {
+            Cursor c = getReadableDatabase().rawQuery("SELECT video_id, user_rating FROM tracks_cache WHERE COALESCE(user_rating, 0) > 0", null);
+            while (c.moveToNext()) m.put(c.getString(0), c.getInt(1));
+            c.close();
+        } catch (Throwable ignored) {}
+        return m;
     }
 
     private int scalarInt(String sql) {

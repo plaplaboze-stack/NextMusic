@@ -62,7 +62,7 @@ public class LocalServer {
 
     private void handle(Socket sock) {
         try {
-            sock.setSoTimeout(15000); InputStream is = sock.getInputStream(); OutputStream os = sock.getOutputStream();
+            sock.setSoTimeout(30000); InputStream is = sock.getInputStream(); OutputStream os = sock.getOutputStream();
             String reqLine = readLine(is); if (reqLine == null || reqLine.isEmpty()) { sock.close(); return; }
             String[] parts = reqLine.split(" "); String method = parts.length > 0 ? parts[0] : "GET", fullTarget = parts.length > 1 ? parts[1] : "/";
             Map<String, String> hdrs = new HashMap<>(); String hl;
@@ -90,6 +90,9 @@ public class LocalServer {
                 else if ("/api/thumb".equals(path)) { Object[] th = YtmClient.fetchThumb(ctx, qs.getOrDefault("id", ""), qs.getOrDefault("u", "")); if (th == null) sendJson(os, new JSONObject().put("error", "404"), 404); else sendBytes(os, 200, (String) th[0], (byte[]) th[1]); }
                 else if ("/api/local-tracks".equals(path)) sendJson(os, new JSONObject().put("tracks", listLocalAudio()));
                 else if ("/api/local-file".equals(path)) serveLocalAudioFile(os, qs.getOrDefault("path", ""), hdrs.get("range"));
+                else if ("/api/yt-audio".equals(path)) serveYtAudioStream(os, qs.getOrDefault("id", ""), hdrs.get("range"));
+                else if ("/api/track-beats".equals(path)) sendJson(os, getTrackBeatsPayload(qs.getOrDefault("id", ""), qs.getOrDefault("artist", ""), qs.getOrDefault("title", ""), qs.getOrDefault("url", "")));
+                else if ("/api/native-player/state".equals(path)) sendJson(os, MediaKeepAliveService.getPlaybackSnapshot());
                 else if ("/api/reload-index".equals(path)) sendJson(os, new JSONObject().put("ok", engine.load()).put("index_tracks", engine.n));
                 else if ("/api/playlists/custom".equals(path)) sendJson(os, new JSONObject().put("playlists", db.getCustomPlaylists()));
                 else if ("/api/analyzed-artists".equals(path)) sendJson(os, getAnalyzedArtistsPayload());
@@ -136,6 +139,8 @@ public class LocalServer {
                 else if ("/api/worker/flush".equals(path)) { engine.buildTasteClusters(); engine.persist(); sendJson(os, new JSONObject().put("ok", true).put("clusters", engine.clusters.size())); }
                 else if ("/api/worker/start".equals(path)) { worker.startWorker(); sendJson(os, new JSONObject().put("ok", true).put("stats", db.getStats(engine, worker))); }
                 else if ("/api/worker/stop".equals(path)) { worker.stopWorker(); sendJson(os, new JSONObject().put("ok", true).put("stats", db.getStats(engine, worker))); }
+                else if ("/api/native-player/cmd".equals(path)) { MediaKeepAliveService.handleControlFromServer(ctx, payload); sendJson(os, new JSONObject().put("ok", true)); }
+                else if ("/api/ytm-history/sync".equals(path)) { final String hv = payload.optString("video_id", ""), hck = payload.optString("cookies", ""); final double hsec = payload.optDouble("watch_sec", 15.0); pool.submit(() -> YtmClient.reportYtMusicHistory(hv, hck, hsec)); sendJson(os, new JSONObject().put("ok", true)); }
                 else if ("/api/logs/clear".equals(path)) { LogBus.clear(); sendJson(os, new JSONObject().put("ok", true)); }
                 else if ("/api/translate".equals(path)) sendJson(os, new JSONObject().put("translated", YtmClient.translateLines(payload.optJSONArray("lines"), payload.optString("target", "pl"))));
                 else if ("/api/artist/analyze-all".equals(path)) { String an = payload.optString("name"), bid = payload.optString("browse_id"); new Thread(() -> worker.crawlFullArtist(an, bid)).start(); sendJson(os, new JSONObject().put("ok", true)); }
@@ -158,6 +163,138 @@ public class LocalServer {
         } catch (Throwable ignored) { try { sock.close(); } catch (Throwable ignored2) {} }
     }
 
+
+
+    private final Set<String> activeAudioDownloads = Collections.synchronizedSet(new HashSet<>());
+
+    private void triggerBackgroundAudioCache(final String vid, final YtmClient.StreamInfo si) {
+        if (si == null || si.contentLength <= 0 || si.contentLength > 35_000_000L) return;
+        final File doneFile = new File(ctx.getCacheDir(), "yt_" + vid + ".done");
+        final File audioFile = new File(ctx.getCacheDir(), "yt_" + vid + ".audio");
+        if (doneFile.exists() && audioFile.exists()) return;
+        if (!activeAudioDownloads.add(vid)) return;
+        pool.submit(() -> {
+            File tmp = new File(ctx.getCacheDir(), "yt_" + vid + ".tmp");
+            try {
+                HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
+                c.setConnectTimeout(8000); c.setReadTimeout(20000);
+                c.setRequestProperty("User-Agent", si.userAgent);
+                if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
+                    InputStream is = c.getInputStream();
+                    FileOutputStream fos = new FileOutputStream(tmp);
+                    byte[] buf = new byte[16384]; int r; long tot = 0;
+                    while ((r = is.read(buf)) != -1) { fos.write(buf, 0, r); tot += r; }
+                    fos.close(); is.close();
+                    if (tot > 16384) {
+                        if (audioFile.exists()) audioFile.delete();
+                        tmp.renameTo(audioFile);
+                        new FileOutputStream(doneFile).close();
+                    }
+                }
+            } catch (Throwable ignored) {
+                if (tmp.exists()) tmp.delete();
+            } finally {
+                activeAudioDownloads.remove(vid);
+            }
+        });
+    }
+
+    private void serveYtAudioStream(OutputStream os, String rawVid, String rangeHdr) throws IOException {
+        String vid = rawVid == null ? "" : rawVid.replaceAll("[^a-zA-Z0-9_-]", "");
+        if (vid.isEmpty()) { sendBytes(os, 404, "text/plain", "bad_id".getBytes("UTF-8")); return; }
+        File doneFile = new File(ctx.getCacheDir(), "yt_" + vid + ".done");
+        File cacheFile = new File(ctx.getCacheDir(), "yt_" + vid + ".audio");
+        if (doneFile.exists() && cacheFile.exists() && cacheFile.length() > 16384) {
+            serveLocalAudioFile(os, cacheFile.getAbsolutePath(), rangeHdr);
+            return;
+        }
+        YtmClient.StreamInfo si = YtmClient.resolveAudioStream(vid);
+        if (si == null || si.url == null) {
+            sendBytes(os, 404, "text/plain", "no_stream".getBytes("UTF-8"));
+            return;
+        }
+        triggerBackgroundAudioCache(vid, si);
+
+        for (int attempt = 0; attempt < 2; attempt++) {
+            HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
+            c.setConnectTimeout(8000); c.setReadTimeout(25000);
+            c.setRequestProperty("User-Agent", si.userAgent);
+            if (rangeHdr != null && !rangeHdr.isEmpty()) c.setRequestProperty("Range", rangeHdr);
+            int code = c.getResponseCode();
+            if ((code == 403 || code == 410) && attempt == 0) {
+                YtmClient.invalidateStreamCache(vid);
+                si = YtmClient.resolveAudioStream(vid);
+                if (si == null) break;
+                continue;
+            }
+            if (code != 200 && code != 206) {
+                sendBytes(os, 502, "text/plain", ("yt_" + code).getBytes("UTF-8"));
+                return;
+            }
+            String ct = c.getContentType();
+            if (ct == null || ct.isEmpty()) ct = si.mimeType;
+            String cr = c.getHeaderField("Content-Range");
+            long cl = c.getContentLengthLong();
+            StringBuilder hdr = new StringBuilder();
+            hdr.append("HTTP/1.1 ").append(code == 206 ? "206 Partial Content" : "200 OK").append("\r\n");
+            hdr.append("Content-Type: ").append(ct).append("\r\n");
+            hdr.append("Accept-Ranges: bytes\r\n");
+            if (cr != null && !cr.isEmpty()) hdr.append("Content-Range: ").append(cr).append("\r\n");
+            if (cl > 0) hdr.append("Content-Length: ").append(cl).append("\r\n");
+            hdr.append("Connection: close\r\n\r\n");
+            os.write(hdr.toString().getBytes("US-ASCII"));
+            InputStream is = c.getInputStream();
+            byte[] buf = new byte[16384]; int r;
+            while ((r = is.read(buf)) != -1) { os.write(buf, 0, r); }
+            is.close(); os.flush();
+            return;
+        }
+        sendBytes(os, 404, "text/plain", "stream_err".getBytes("UTF-8"));
+    }
+
+    private JSONObject getTrackBeatsPayload(String vid, String artist, String title, String localUrl) {
+        JSONObject cached = db.getTrackBeatsCache(vid);
+        if (cached != null) return cached;
+        File srcFile = null;
+        File tempFile = null;
+        try {
+            if (localUrl != null && localUrl.contains("/api/local-file")) {
+                int idx = localUrl.indexOf("path=");
+                if (idx >= 0) srcFile = new File(URLDecoder.decode(localUrl.substring(idx + 5), "UTF-8"));
+            }
+            if ((srcFile == null || !srcFile.exists()) && !vid.isEmpty() && !vid.startsWith("local_")) {
+                File cf = new File(ctx.getCacheDir(), "yt_" + vid.replaceAll("[^a-zA-Z0-9_-]", "") + ".audio");
+                File df = new File(ctx.getCacheDir(), "yt_" + vid.replaceAll("[^a-zA-Z0-9_-]", "") + ".done");
+                if (df.exists() && cf.exists() && cf.length() > 16384) {
+                    srcFile = cf;
+                } else {
+                    YtmClient.StreamInfo si = YtmClient.resolveAudioStream(vid);
+                    if (si != null && si.url != null) {
+                        tempFile = new File(ctx.getCacheDir(), "beats_tmp_" + System.nanoTime() + ".audio");
+                        HttpURLConnection c = (HttpURLConnection) new URL(si.url).openConnection();
+                        c.setConnectTimeout(8000); c.setReadTimeout(20000);
+                        c.setRequestProperty("User-Agent", si.userAgent);
+                        if (c.getResponseCode() == 200 || c.getResponseCode() == 206) {
+                            InputStream is = c.getInputStream(); FileOutputStream fos = new FileOutputStream(tempFile);
+                            byte[] buf = new byte[16384]; int r; long tot = 0;
+                            while ((r = is.read(buf)) != -1 && tot < 25_000_000L) { fos.write(buf, 0, r); tot += r; }
+                            fos.close(); is.close();
+                            srcFile = tempFile;
+                        }
+                    }
+                }
+            }
+            if (srcFile != null && srcFile.exists()) {
+                JSONObject res = AudioAnalyzer.analyzeBeatsAndSpectrum(ctx, vid, srcFile);
+                if (res.optJSONArray("beats") != null) db.saveTrackBeatsCache(vid, res);
+                return res;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (tempFile != null && tempFile.exists()) tempFile.delete();
+        }
+        return new JSONObject();
+    }
 
     private JSONObject getAnalyzedArtistsPayload() {
         JSONObject out = new JSONObject();

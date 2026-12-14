@@ -1875,10 +1875,10 @@ body { background-image: none !important; background-color: #07070a !important; 
   window.searchSubByIndex = (i) => state.subscriptions[i] && handleSearch(state.subscriptions[i].title);
   window._playQuickPick = (i) => {
     const src = state.quickPicks.length ? state.quickPicks : DEMO_TRACKS;
-    playTrackList(src, i);
+    if (src[i]) playTrackList([{ ...src[i], _singlePick: true }], 0);
   };
-  window._playActivePlaylist = (i) => playTrackList(state.activePlaylist?.tracks || [], i);
-  window._playSearch = (i) => playTrackList(state.searchResults, i);
+  window._playActivePlaylist = (i) => { const list = [...(state.activePlaylist?.tracks || [])]; list._isPlaylist = true; playTrackList(list, i); };
+  window._playSearch = (i) => { if (state.searchResults[i]) playTrackList([{ ...state.searchResults[i], _singlePick: true }], 0); };
   window._playQueue = (i) => playQueueIndex(i);
   window.addToQueueByRef = (ref, i) => {
     const map = { _playActivePlaylist: state.activePlaylist?.tracks || [], _playSearch: state.searchResults };
@@ -1994,7 +1994,7 @@ body { background-image: none !important; background-color: #07070a !important; 
         <div class="hero-banner"><img class="hero-cover" src="${escapeHtml(pl.thumb || pl.tracks?.[0]?.thumb || DEMO_TRACKS[0].thumb)}" alt="" />
         <div><h1 class="hero-title">${escapeHtml(pl.title)}</h1><div class="hero-meta">${pl.tracks.length} ${__t('utworów', 'tracks')}</div>
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          <button class="btn btn-accent" onclick="playTrackList(state.activePlaylist.tracks, 0)">
+          <button class="btn btn-accent" onclick="(() => { const l = [...(state.activePlaylist?.tracks || [])]; l._isPlaylist = true; playTrackList(l, 0); })()">
             <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor"><path d="M8 5v14l11-7z"/></svg> ${__t('Odtwórz', 'Play')}
           </button>
         </div></div></div>
@@ -2054,7 +2054,7 @@ body { background-image: none !important; background-color: #07070a !important; 
     window.render();
   });
 </script>
-<script src="/lg-real.js?v=46"></script>
-<script src="/telemetry.js?v=46"></script>
+<script src="/lg-real.js?v=47"></script>
+<script src="/telemetry.js?v=47"></script>
 </body>
 </html>

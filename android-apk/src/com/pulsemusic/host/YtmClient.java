@@ -667,4 +667,204 @@ public class YtmClient {
         }
         return out;
     }
+
+    public static class StreamInfo {
+        public String url, mimeType, userAgent;
+        public long contentLength, durationMs, fetchedAt;
+    }
+
+    private static final Map<String, StreamInfo> STREAM_CACHE = Collections.synchronizedMap(new LinkedHashMap<String, StreamInfo>(32, 0.75f, true) {
+        @Override protected boolean removeEldestEntry(Map.Entry<String, StreamInfo> e) { return size() > 48; }
+    });
+
+    public static void invalidateStreamCache(String vid) {
+        if (vid != null) STREAM_CACHE.remove(vid);
+    }
+
+    public static StreamInfo resolveAudioStream(String vid) {
+        if (vid == null || vid.isEmpty() || vid.startsWith("local_")) return null;
+        StreamInfo cached = STREAM_CACHE.get(vid);
+        if (cached != null && (System.currentTimeMillis() - cached.fetchedAt) < 5400_000L) return cached;
+
+        String[][] clients = {
+            {"VISIONOS", "0.1", "Apple", "RealityDevice14,1", "visionOS", "26.0", "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15", "0"},
+            {"IOS", "19.45.4", "Apple", "iPhone16,2", "iOS", "18.1.0", "com.google.ios.youtube/19.45.4 (iPhone16,2; U; CPU iOS 18_1_0 like Mac OS X)", "0"},
+            {"ANDROID_VR", "1.65.10", "Oculus", "Quest 3", "Android", "12L", "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip", "32"}
+        };
+
+        for (String[] cl : clients) {
+            try {
+                JSONObject clientObj = new JSONObject()
+                    .put("clientName", cl[0])
+                    .put("clientVersion", cl[1])
+                    .put("deviceMake", cl[2])
+                    .put("deviceModel", cl[3])
+                    .put("osName", cl[4])
+                    .put("osVersion", cl[5])
+                    .put("hl", "en")
+                    .put("gl", "US");
+                int sdk = Integer.parseInt(cl[7]);
+                if (sdk > 0) clientObj.put("androidSdkVersion", sdk);
+
+                JSONObject body = new JSONObject()
+                    .put("context", new JSONObject().put("client", clientObj))
+                    .put("videoId", vid)
+                    .put("contentCheckOk", true)
+                    .put("racyCheckOk", true);
+
+                HttpURLConnection c = (HttpURLConnection) new URL("https://www.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection();
+                c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(6500); c.setReadTimeout(8000);
+                c.setRequestProperty("Content-Type", "application/json");
+                c.setRequestProperty("User-Agent", cl[6]);
+                OutputStream os = c.getOutputStream(); os.write(body.toString().getBytes("UTF-8")); os.close();
+                if (c.getResponseCode() != 200) continue;
+                String raw = readAll(c.getInputStream());
+                JSONObject root = new JSONObject(raw);
+                JSONObject ps = root.optJSONObject("playabilityStatus");
+                if (ps != null && !"OK".equals(ps.optString("status"))) continue;
+                JSONObject sd = root.optJSONObject("streamingData");
+                if (sd == null) continue;
+
+                JSONArray adaptive = sd.optJSONArray("adaptiveFormats");
+                JSONObject bestAudio = null;
+                int bestScore = -1;
+                if (adaptive != null) {
+                    for (int i = 0; i < adaptive.length(); i++) {
+                        JSONObject f = adaptive.optJSONObject(i);
+                        if (f == null) continue;
+                        String u = f.optString("url", "");
+                        String mime = f.optString("mimeType", "").toLowerCase(Locale.US);
+                        if (u.isEmpty() || !mime.startsWith("audio/")) continue;
+                        int br = f.optInt("bitrate", 0);
+                        int sc = (mime.contains("audio/mp4") ? 1000000 : 100000) + Math.min(br, 320000);
+                        if (sc > bestScore) { bestScore = sc; bestAudio = f; }
+                    }
+                }
+                if (bestAudio == null) {
+                    JSONArray fmts = sd.optJSONArray("formats");
+                    if (fmts != null) {
+                        for (int i = 0; i < fmts.length(); i++) {
+                            JSONObject f = fmts.optJSONObject(i);
+                            if (f == null) continue;
+                            String u = f.optString("url", "");
+                            if (!u.isEmpty()) { bestAudio = f; break; }
+                        }
+                    }
+                }
+                if (bestAudio != null) {
+                    StreamInfo si = new StreamInfo();
+                    si.url = bestAudio.optString("url");
+                    String m = bestAudio.optString("mimeType", "audio/mp4");
+                    if (m.contains(";")) m = m.split(";")[0].trim();
+                    si.mimeType = m;
+                    si.userAgent = cl[6];
+                    si.contentLength = Long.parseLong(bestAudio.optString("contentLength", "0"));
+                    si.durationMs = Long.parseLong(bestAudio.optString("approxDurationMs", "0"));
+                    si.fetchedAt = System.currentTimeMillis();
+                    STREAM_CACHE.put(vid, si);
+                    LogBus.add("AUDIO", "Strumien " + cl[0] + " dla " + vid + " (" + si.mimeType + ")");
+                    return si;
+                }
+            } catch (Throwable ignored) {}
+        }
+        return null;
+    }
+
+    private static String sha1Hex(String s) {
+        try {
+            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-1");
+            byte[] dig = md.digest(s.getBytes("UTF-8"));
+            StringBuilder sb = new StringBuilder();
+            for (byte b : dig) sb.append(String.format(Locale.US, "%02x", b & 0xff));
+            return sb.toString();
+        } catch (Throwable e) { return ""; }
+    }
+
+    private static String extractCookieVal(String cookies, String key) {
+        if (cookies == null) return "";
+        for (String part : cookies.split(";")) {
+            String p = part.trim();
+            int eq = p.indexOf('=');
+            if (eq > 0 && p.substring(0, eq).trim().equals(key)) return p.substring(eq + 1).trim();
+        }
+        return "";
+    }
+
+    private static String genCpn() {
+        String chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+        Random r = new Random();
+        StringBuilder sb = new StringBuilder(16);
+        for (int i = 0; i < 16; i++) sb.append(chars.charAt(r.nextInt(chars.length())));
+        return sb.toString();
+    }
+
+    public static String reportYtMusicHistory(String vid, String cookieStr, double watchSec) {
+        if (vid == null || vid.isEmpty() || vid.startsWith("local_")) return "skip_local";
+        if (cookieStr == null || cookieStr.trim().isEmpty()) return "no_cookies";
+        String sapisid = extractCookieVal(cookieStr, "__Secure-3PAPISID");
+        if (sapisid.isEmpty()) sapisid = extractCookieVal(cookieStr, "SAPISID");
+        if (sapisid.isEmpty()) sapisid = extractCookieVal(cookieStr, "__Secure-1PAPISID");
+        if (sapisid.isEmpty()) return "no_sapisid";
+
+        try {
+            long ts = System.currentTimeMillis() / 1000L;
+            String auth = "SAPISIDHASH " + ts + "_" + sha1Hex(ts + " " + sapisid + " https://music.youtube.com");
+            String cpn = genCpn();
+            JSONObject body = new JSONObject(YT_CONTEXT)
+                .put("videoId", vid)
+                .put("cpn", cpn)
+                .put("playbackContext", new JSONObject().put("contentPlaybackContext", new JSONObject().put("html5Preference", "HTML5_PREF_WANTS")));
+
+            HttpURLConnection c = (HttpURLConnection) new URL("https://music.youtube.com/youtubei/v1/player?prettyPrint=false").openConnection();
+            c.setRequestMethod("POST"); c.setDoOutput(true); c.setConnectTimeout(6000); c.setReadTimeout(7000);
+            c.setRequestProperty("Content-Type", "application/json");
+            c.setRequestProperty("Cookie", cookieStr);
+            c.setRequestProperty("Authorization", auth);
+            c.setRequestProperty("X-Origin", "https://music.youtube.com");
+            c.setRequestProperty("Origin", "https://music.youtube.com");
+            c.setRequestProperty("X-Goog-AuthUser", "0");
+            c.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0");
+            OutputStream os = c.getOutputStream(); os.write(body.toString().getBytes("UTF-8")); os.close();
+            if (c.getResponseCode() != 200) return "player_http_" + c.getResponseCode();
+            JSONObject root = new JSONObject(readAll(c.getInputStream()));
+            JSONObject pt = root.optJSONObject("playbackTracking");
+            if (pt == null) return "no_tracking";
+            String pbUrl = pt.optJSONObject("videostatsPlaybackUrl") != null ? pt.optJSONObject("videostatsPlaybackUrl").optString("baseUrl", "") : "";
+            String wtUrl = pt.optJSONObject("videostatsWatchtimeUrl") != null ? pt.optJSONObject("videostatsWatchtimeUrl").optString("baseUrl", "") : "";
+            if (pbUrl.isEmpty()) return "no_pb_url";
+
+            long dur = Math.max(30L, Long.parseLong(root.optJSONObject("videoDetails") != null ? root.optJSONObject("videoDetails").optString("lengthSeconds", "180") : "180"));
+            long cmt = Math.max(1L, Math.min(dur, Math.round(watchSec)));
+            String sep = pbUrl.contains("?") ? "&" : "?";
+            String fullPb = pbUrl + sep + "ver=2&cpn=" + URLEncoder.encode(cpn, "UTF-8") + "&el=detailpage&ps=music&len=" + dur + "&cmt=" + cmt;
+            int code = hitTrackingUrl(fullPb, cookieStr, auth);
+
+            if (!wtUrl.isEmpty()) {
+                String wSep = wtUrl.contains("?") ? "&" : "?";
+                String fullWt = wtUrl + wSep + "ver=2&cpn=" + URLEncoder.encode(cpn, "UTF-8") + "&el=detailpage&ps=music&len=" + dur + "&st=0&et=" + cmt + "&cmt=" + cmt + "&state=playing";
+                hitTrackingUrl(fullWt, cookieStr, auth);
+            }
+            if (code == 200 || code == 204) {
+                LogBus.add("YTM-HIST", "Zsynchronizowano z Historia YT Music: " + vid);
+                return "ok";
+            }
+            return "track_http_" + code;
+        } catch (Throwable e) { return "err_" + e.getMessage(); }
+    }
+
+    private static int hitTrackingUrl(String urlStr, String cookies, String auth) {
+        try {
+            HttpURLConnection g = (HttpURLConnection) new URL(urlStr).openConnection();
+            g.setConnectTimeout(5000); g.setReadTimeout(6000);
+            g.setRequestProperty("Cookie", cookies);
+            g.setRequestProperty("Authorization", auth);
+            g.setRequestProperty("Origin", "https://music.youtube.com");
+            g.setRequestProperty("Referer", "https://music.youtube.com/");
+            g.setRequestProperty("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/128.0.0.0");
+            int code = g.getResponseCode();
+            try { g.getInputStream().close(); } catch (Throwable ignored) {}
+            return code;
+        } catch (Throwable ignored) { return 0; }
+    }
+
 }

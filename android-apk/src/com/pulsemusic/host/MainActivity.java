@@ -32,7 +32,42 @@ public class MainActivity extends Activity {
     private class PulseBridge {
         @JavascriptInterface public void syncState(final String title, final String artist, final boolean playing) {
             isPlaying = playing;
+            if (MediaKeepAliveService.isNativeActive()) return;
             startService(new Intent(MainActivity.this, MediaKeepAliveService.class).setAction(MediaKeepAliveService.ACTION_UPDATE).putExtra("title", title).putExtra("artist", artist).putExtra("playing", playing));
+        }
+        @JavascriptInterface public String getYtCookies() {
+            try {
+                String c1 = CookieManager.getInstance().getCookie("https://music.youtube.com");
+                String c2 = CookieManager.getInstance().getCookie("https://www.youtube.com");
+                if (c1 != null && !c1.isEmpty()) return c1;
+                return c2 != null ? c2 : "";
+            } catch (Throwable ignored) { return ""; }
+        }
+        @JavascriptInterface public void openYtMusicLogin() {
+            runOnUiThread(() -> {
+                final WebView popup = new WebView(MainActivity.this);
+                popup.setBackgroundColor(Color.parseColor("#07070a"));
+                WebSettings pws = popup.getSettings();
+                pws.setJavaScriptEnabled(true); pws.setDomStorageEnabled(true); pws.setDatabaseEnabled(true);
+                pws.setUserAgentString(pws.getUserAgentString().replace("; wv", ""));
+                CookieManager.getInstance().setAcceptCookie(true);
+                CookieManager.getInstance().setAcceptThirdPartyCookies(popup, true);
+                popup.setWebViewClient(new WebViewClient() {
+                    @Override public void onPageFinished(WebView view, String url) {
+                        CookieManager.getInstance().flush();
+                        if (url != null && url.startsWith("https://music.youtube.com")) {
+                            String ck = getYtCookies();
+                            if (ck.contains("SAPISID")) {
+                                closePopup(popup);
+                                MainActivity.dispatchJs("__onYtMusicCookiesReady");
+                            }
+                        }
+                    }
+                });
+                activePopup = popup;
+                rootLayout.addView(popup, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+                popup.loadUrl("https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fmusic.youtube.com%2F");
+            });
         }
     }
 
@@ -142,6 +177,7 @@ public class MainActivity extends Activity {
     public class PulseMediaBridge {
         @android.webkit.JavascriptInterface
         public void updateMedia(String title, String artist, String thumb, boolean playing, long durationMs, long positionMs) {
+            if (MediaKeepAliveService.isNativeActive()) return;
             try {
                 android.content.Intent i = new android.content.Intent(MainActivity.this, MediaNotificationService.class);
                 i.setAction(MediaNotificationService.ACTION_UPDATE);

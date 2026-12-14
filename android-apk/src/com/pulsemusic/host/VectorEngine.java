@@ -501,6 +501,7 @@ public class VectorEngine {
         long now = System.currentTimeMillis() / 1000L;
 
         Map<String, long[]> cacheMap = db.getTracksCacheMap();
+        Map<String, Integer> userRatings = db.getUserRatingsMap();
         List<AppDatabase.PlaySignal> playSignals = db.getPlayAggregatedSignals(80);
         List<String[]> timeEvents = db.getCircularTimeEvents(curHour);
         Map<String, Map<String, Float>> markov = db.getMarkovTransitions();
@@ -890,6 +891,12 @@ public class VectorEngine {
             float tasteRaw = cr != null ? cr[4] / 100f : 0f;
             float tasteSat = (float) Math.tanh(tasteRaw / 12.0);
             float rediscovery = 0f, fatigue = 0f;
+            Integer uRate = userRatings.get(vid);
+            float ratingBias = 0f;
+            if (uRate != null && uRate > 0) {
+                if (uRate >= 8) ratingBias = (uRate - 6) * 0.045f;
+                else if (uRate <= 4) ratingBias = (uRate - 5) * 0.14f;
+            }
             if (lastTs > 0) {
                 float hoursSince = Math.max(0f, (now - lastTs) / 3600.0f);
                 if (hoursSince < 0.75f) fatigue = 4.0f;
@@ -909,7 +916,7 @@ public class VectorEngine {
                     ? (novWeight * kNiche * novRaw - 0.20f * kNiche * pop - (isSeed[i] ? 0.20f * kNiche : 0f))
                     : ((isSeed[i] ? 0.28f * kNiche : 0f) + 0.16f * kNiche * Math.max(0f, tasteSat));
 
-            fit[i] = audioSim[i] + 0.14f * tasteSat + rediscovery + discSc - fatigue;
+            fit[i] = audioSim[i] + 0.14f * tasteSat + ratingBias + rediscovery + discSc - fatigue;
             allowed[i] = fit[i] > -500f;
         }
 
