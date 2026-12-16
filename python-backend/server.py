@@ -1560,6 +1560,13 @@ def _recommend_pro_impl(payload: dict):
     placeholders = ",".join("?" for _ in bucket_hours)
     now = int(time.time())
     _now_dt = datetime.now()
+    try:
+        jitter = float(payload.get("jitter") or 0.0)
+    except Exception:
+        jitter = 0.0
+    jitter = max(0.0, min(0.35, jitter))
+    rotation_seed = str(payload.get("rotation_seed") or "")
+    jitter_seed = str(payload.get("jitter_seed") or payload.get("queue_revision") or now)
     ctx_vec = context_vector(_now_dt.hour, _now_dt.weekday(), energy_slider, discovery, bpm_match)
     with _model_lock:
         bandit_model.ensure_arms(len(engine.clusters) if engine.clusters else 1)
@@ -1785,6 +1792,14 @@ def _recommend_pro_impl(payload: dict):
             a = str(ps.get("artist") or "").lower().strip()
             if a: skip_artists.add(a)
 
+    # Pozytywna affinity artysty (ostatnie 24h) - wygladza ranking artystow, ktorych user lubi.
+    artist_affinity = {}
+    for ps in play_signals:
+        if ps["weight"] > 0.15 and (now - ps["ts"]) < 86400:
+            a = str(ps.get("artist") or "").lower().strip()
+            if a:
+                artist_affinity[a] = artist_affinity.get(a, 0.0) + float(ps["weight"])
+
     # Exploration bonus (UCB-like) rosnie z suwakiem discovery - daje szanse nowym utworom
     # zamiast monopolizacji topki przez kilka pewniakow.
     explore_k = 0.10 * max(0.0, d_norm - 0.35)
@@ -1826,10 +1841,11 @@ def _recommend_pro_impl(payload: dict):
             if cand_art and cand_art in skip_artists:
                 artist_pen = 0.18
 
-        # Deterministic pseudo-random exploration (stabilne w obrebie sesji)
-        expl = explore_k * (1.0 / math.sqrt(1.0 + p_cnt + 0.5 * s_cnt)) * (
-            (int(hashlib.md5(vid.encode("utf-8")).hexdigest()[:8], 16) % 1000) / 1000.0
-        )
+        # Deterministic pseudo-random exploration (stabilne w obrebie sesji, ale rotuje z rotation_seed)
+        _salt = (rotation_seed or str(datetime.now().timetuple().tm_yday)).encode("utf-8")
+        _h = hashlib.md5(vid.encode("utf-8") + b"|" + _salt).hexdigest()
+        _r01 = (int(_h[:8], 16) % 1000) / 1000.0
+        expl = explore_k * (1.0 / math.sqrt(1.0 + p_cnt + 0.5 * s_cnt)) * _r01
 
         # Regret: predict P(skip) and demote before showing.
         _p_skip = 0.0
@@ -1844,8 +1860,22 @@ def _recommend_pro_impl(payload: dict):
             _tr_cl = int(np.argmax([float(np.dot(c, engine.mert[i])) for c in engine.clusters]))
             _cb = cluster_delta(bandit_model, ctx_vec, _tr_cl, 0.12)
 
+        cand_art = str(engine.meta[i].get("artist") or "").lower().strip()
+        aff = min(0.12, 0.06 * artist_affinity.get(cand_art, 0.0)) if cand_art else 0.0
+        rep_pen = 0.0
+        if cand_art and recent_artists:
+            for _di, _ra in enumerate(recent_artists[:6]):
+                if cand_art == _ra:
+                    rep_pen = max(rep_pen, 0.22 / (_di + 1))
+                    break
+        jit = 0.0
+        if jitter > 0.0:
+            _hj = hashlib.md5(vid.encode("utf-8") + b"|j|" + jitter_seed.encode("utf-8")).hexdigest()
+            jit = jitter * ((int(_hj[:8], 16) % 1000) / 1000.0 - 0.5)
+        nov = (0.06 * _r01) if (p_cnt == 0 and d_norm >= 0.40) else 0.0
         fit[i] = (float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc
-                  - fatigue - artist_pen + expl - 1.15 * _p_skip + _cb)
+                  - fatigue - artist_pen + expl - 1.15 * _p_skip + _cb
+                  + aff - rep_pen + jit + nov)
 
     alt_cluster = engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)] if len(engine.clusters) >= 2 else None
     order = np.argsort(fit)[::-1]

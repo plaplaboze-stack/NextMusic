@@ -32,3 +32,23 @@ NextMusic UX/Visualizer Fixes (P1)
       (baseline / no-bandit / no-regret / no-dpp / full), kalibracja regret (Brier/ECE).
       Wynik: skip_rate 0.538 -> 0.484 (-5.4 pp), completion 0.537 -> 0.550,
       Brier 0.260, ECE 0.132.
+
+NextMusic Recommender P1 (v2.1)
+================================
+
+[x] 17. Bug: Szybki wybor po restarcie (np. 4 dni pozniej) ZAWSZE taki sam, dopiero "Odswiez" zmienia
+      Przyczyny (3 zlozone):
+      a) Na starcie aplikacja przywracala quickPicks ze snapshotu localStorage/session-cache
+         (sprzed 4 dni); buildQuickPicks() nie bylo wolane przy boot.
+      b) /api/recommend ignorowal pole "jitter" (nigdy nie bylo czytane w _recommend_pro_impl).
+      c) Exploration bonus "expl" byl deterministyczny od md5(video_id) -> ten sam ranking
+         niezaleznie od dnia.
+      Fix:
+      - backend: jitter (0..0.35) + rotation_seed (sól md5) + jitter_seed
+      - frontend: auto-odswiez quickPicks gdy cache starszy niz 45 min
+        (__pmMaybeRefreshQuickPicks + pm-quickpicks-updated + pm_qp_saved_at)
+      - buildQuickPicks losuje seed z likedTracks i wysyla jitter+rotation_seed
+[x] 18. Pozytywna affinity artysty (ostatnie 24h, wygladzanie) w fit[]
+[x] 19. Kara za powtorke artysty w oknie ostatnich 6 (poza beamem, w fit[])
+[x] 20. Novely bonus dla utworow z play_count=0 przy discovery >= 40
+[x] 21. Jitter per-utwor w fit[] (rotacja rankingu miedzy sesjami)

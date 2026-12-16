@@ -1607,17 +1607,21 @@ body { background-image: none !important; background-color: #07070a !important; 
     };
     // 1) Aplikacja: lokalny silnik rekomendacji (z suwakami sesji) uklada szybki wybor.
     try {
+      const _seedPool = state.likedTracks || [];
+      const _seed = _seedPool.length ? _seedPool[Math.floor(Math.random() * _seedPool.length)] : null;
       const res = await fetch('/api/recommend', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           mood: window.__activeHomeMood || 'Wszystko',
-          current_id: '',
-          current_artist: '',
+          current_id: _seed?.id || '',
+          current_artist: _seed?.artist || '',
           recent_ids: (state.quickPicks || []).map(t => t.id).filter(Boolean),
           discovery: state.aiSettings?.discovery ?? 45,
           energy: state.aiSettings?.energy ?? 65,
           bpm_match: state.aiSettings?.bpmMatch ?? 80,
+          jitter: 0.14,
+          rotation_seed: String(Date.now()),
           lang: window.__getLang?.() || 'pl',
           limit: 24
         })
@@ -1641,6 +1645,7 @@ body { background-image: none !important; background-color: #07070a !important; 
       }
     }
     state.quickPicks = list;
+    try { window.dispatchEvent(new CustomEvent('pm-quickpicks-updated')); } catch {}
   }
 
   function parsePlaylistItems(items) {
@@ -1963,6 +1968,7 @@ body { background-image: none !important; background-color: #07070a !important; 
     if (fresh.length) {
       state.quickPicks = fresh.slice(0, 18);
       if (fresh.length > 18) window.__setHomeMixTracks?.(fresh.slice(18, 24));
+      try { window.dispatchEvent(new CustomEvent('pm-quickpicks-updated')); } catch {}
       render();
       showToast(__t('Odświeżono Szybki wybór', 'Quick picks refreshed'));
     }

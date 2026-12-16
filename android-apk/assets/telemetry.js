@@ -2273,6 +2273,12 @@
     if (snap.likedTracks?.length) state.likedTracks = snap.likedTracks;
     if (snap.quickPicks?.length) state.quickPicks = snap.quickPicks;
     if (snap.subscriptions?.length) state.subscriptions = snap.subscriptions;
+    if (snap.saved_at) {
+      try {
+        localStorage.setItem('pm_qp_saved_at', String(snap.saved_at));
+        window.__pmQPState = { savedAt: Number(snap.saved_at) };
+      } catch {}
+    }
     // Przywróć ważny token (jeśli ma < 1h)
     const tok = localStorage.getItem(TOK_KEY);
     const exp = Number(localStorage.getItem(EXP_KEY) || 0);
@@ -2294,7 +2300,37 @@
   } catch {}
   fetch('/api/session-cache').then(r => r.ok ? r.json() : null).then(d => {
     if (d && (d.profile || d.channel) && !state.profile) applySessionSnap(d);
+    try { window.__pmMaybeRefreshQuickPicks?.(); } catch {}
   }).catch(() => {});
+
+  // Auto-odswiez Szybki wybor gdy cache jest przestarzaly (np. apka uruchomiona 4 dni pozniej).
+  window.__pmMaybeRefreshQuickPicks = function () {
+    try {
+      if (window.__pmQPRefreshPending) return;
+      const qp = state.quickPicks || [];
+      if (!qp.length) return;
+      const savedAt = Number(window.__pmQPState?.savedAt || localStorage.getItem('pm_qp_saved_at') || 0);
+      const ageMs = Date.now() - savedAt;
+      const stale = !savedAt || ageMs > 45 * 60 * 1000;
+      if (!stale) return;
+      if (typeof window.refreshQuickPicks !== 'function') return;
+      window.__pmQPRefreshPending = true;
+      setTimeout(() => {
+        try { window.refreshQuickPicks(); } catch {}
+        window.__pmQPRefreshPending = false;
+      }, 900);
+    } catch {}
+  };
+  setTimeout(() => { try { window.__pmMaybeRefreshQuickPicks?.(); } catch {} }, 1400);
+
+  window.addEventListener('pm-quickpicks-updated', () => {
+    try {
+      const t = Date.now();
+      localStorage.setItem('pm_qp_saved_at', String(t));
+      window.__pmQPState = { savedAt: t };
+      saveAuthAndCache();
+    } catch {}
+  });
 
   // Zabezpiecz apiFetch przed fałszywym tokenem 'cached_session' -> ciche odświeżenie lub zachowanie cache
   const origApiFetch = window.apiFetch;
@@ -2400,6 +2436,8 @@
     localStorage.removeItem(EXP_KEY);
     localStorage.removeItem(EMAIL_KEY);
     localStorage.removeItem(CACHE_KEY);
+    localStorage.removeItem('pm_qp_saved_at');
+    window.__pmQPState = null;
     fetch('/api/session-cache/clear', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' }).catch(() => {});
     return origLogout8.apply(this, arguments);
   };
