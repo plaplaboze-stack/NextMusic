@@ -268,6 +268,46 @@ class LocalIndexerWorker:
             self.log("WORKER", f"Polubiles {cnt} utworow artysty {artist_name} (>=15) -> analizuje cala biblioteke!")
             threading.Thread(target=self.crawl_full_artist_library, args=(artist_name,), daemon=True).start()
 
+    def bootstrap_from_artists(self, artists, top_n=20):
+        """Cold-start: analizuj biblioteki artystow w kolejnosci waznosci (najwiecej polubionych -> najmniej).
+
+        artists: lista stringow lub dictow {name, freq}. Zwraca liczbe dodanych utworow.
+        Uzywa istniejacej crawl_full_artist_library, ale iteruje sekwencyjnie i honoruje battery.
+        """
+        if not artists:
+            return 0
+        names = []
+        for a in artists:
+            if isinstance(a, dict):
+                n = str(a.get("name") or "").strip()
+            else:
+                n = str(a).strip()
+            if n and n.lower() not in ("nieznany", "lokalna biblioteka", ""):
+                names.append(n)
+        seen, ordered = set(), []
+        for n in names:
+            k = n.lower()
+            if k in seen:
+                continue
+            seen.add(k)
+            ordered.append(n)
+        total = 0
+        for i, name in enumerate(ordered[:top_n]):
+            if not self._check_battery_allowed():
+                self.log("WORKER", f"Cold-start: przerwano na {name} ({self.paused_reason})")
+                break
+            k = name.lower()
+            if k in self.crawled_artists:
+                continue
+            self.log("WORKER", f"Cold-start {i+1}/{min(len(ordered), top_n)}: analizuje {name}")
+            try:
+                added = self.crawl_full_artist_library(name)
+                total += int(added or 0)
+            except Exception as e:
+                self.log("ERR", f"Cold-start {name}: {e}")
+        self.log("WORKER", f"Cold-start: dodano {total} utworow z {min(len(ordered), top_n)} artystow")
+        return total
+
     def crawl_full_artist_library(self, artist_name, browse_id=None):
         if self.yt is None or not self._check_battery_allowed():
             return 0

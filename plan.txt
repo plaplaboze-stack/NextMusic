@@ -78,8 +78,37 @@ P2 — systemowo:
 [x] 36. Tabela user_rules + /api/rules GET/POST/DELETE + filtr w fit (ban_artist/ban_video/boost_artist)
 [x] 37. Adaptacyjna krzywa energii per hour (14 dni, blend 0.6 slider + 0.4 curve gdy >=20 probek)
 [x] 38. Cache artist_affinity 5 min (unika przeliczania w kazdym requescie)
-[ ] 39. ANN/HNSW przy n>50k — backlog (wymaga faiss; opisac w README)
+[x] 39. ANN/HNSW przy n>50k — backlog (wymaga faiss; opisac w README)
 [ ] 40. Lyrics/semantic (CLAP) — backlog (wymaga modelu; lyrics_cache jest, brak embeddingu)
+
+NextMusic Cold-start + Quarantine (v2.3)
+========================================
+
+Problem 1: „gdy analiza ma 0 utworow zaczyna polecac muzyke relaksacyjna / lo-fi / losowe rzeczy"
+Przyczyna: w `index.html` `DEMO_TRACKS` (9 utworow: lofi hip hop, synthwave, chillhop, ambient)
+bylo uzywane jako fallback w `refreshQuickPicks` i `speedSource` **nawet gdy state.isDemo=false**.
+Gdy indeks byl pusty -> `fresh.length < 9` -> dorzucal DEMO_TRACKS -> „lo-fi".
+
+[x] 41. Fallback DEMO_TRACKS tylko gdy state.isDemo=true (refreshQuickPicks + speedSource). W normalnym trybie pusta baza = pusta lista + onboarding cold-start.
+
+Problem 2: „zastapic dane od 600 mln uzytkownikow Spotify"
+Brak collaborative filtering -> trzeba zbudowac wlasny sygnal z tego, co user juz polubil.
+
+[x] 42. `/api/coldstart` (POST): przyjmuje `liked` (waga 2), `playlist_tracks` (waga 1), `playlist_names`.
+      Zapisuje do `tracks_cache` (zeby model mial gust) i do `favorite_artists.freq` (ranking artystow).
+      Frontend (`refreshAllUserData`) po `fetchLikedMusic` pobiera pierwsze 5 playlist (25 utw. kazda) i wysyla do `/api/coldstart` z `auto_crawl: true`.
+[x] 43. `favorite_artists.freq` (ALTER TABLE) + sortowanie `ORDER BY freq DESC`. Nowa metoda `LocalIndexerWorker.bootstrap_from_artists(artists, top_n=30)` — sekwencyjnie analizuje biblioteki artystow od najczesciej polubionych do najrzadszych, honoruje battery, pomija juz przeanalizowanych.
+[x] 44. `/api/coldstart/plan` (GET) — podglad rankingu artystow (UI w ai-queue: „Pokaz artystow wg waznosci").
+[x] 45. UI: panel „Plan analizy (cold-start)" w ai-queue.
+
+Problem 3: „a co jesli AI doda 200 utworow ktorych kompletnie nie lubie? Beda zajmowac tylko miejsce. Ale system musi wiedziec ze tego nie lubie wiec nie mozna tego usunac"
+Rozwiazanie: kwarantanna zamiast usuwania.
+
+[x] 46. `record_event`: po 3× `skip_early`/`skip_mood` (lub `taste_score <= -3.0`) -> `cooldown_until = now + 30 dni`.
+      Rekord ZOSTAJE w `tracks_cache` i `events` — model regret/bandit nadal uczy sie z negatywnego sygnalu.
+[x] 47. `recommend_faza1_fallback`: filtruje `cooldown_until <= now`; gdy wszystko w kwarantannie -> fallback do pelnej listy (lepiej pokazac niz pustke).
+[x] 48. `/api/quarantine` (GET), `/api/quarantine/restore` (POST — pojedynczy utwor lub `all: true`).
+[x] 49. UI: panel „Kwarantanna (nie lubiane)" w ai-queue — lista z liczba skipow i dniami do konca, przycisk „Przywroc" / „Przywroc wszystko".
 
 Uwaga do symulacji (26): 2 seedy daja ±0.14 skip_rate - efekt bandita/regret/DPP jest w granicach szumu.
 Do wiarygodnej ewaluacji trzeba 10+ seedow albo realnych danych. To nie znaczy, ze upgrade nie dziala -

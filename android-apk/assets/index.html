@@ -1572,6 +1572,25 @@ body { background-image: none !important; background-color: #07070a !important; 
       }));
 
       await fetchLikedMusic();
+      // Cold-start: wyslij polubione + playlisty do backendu -> ranking artystow
+      try {
+        const plTracks = [];
+        for (const pl of (state.playlists || []).slice(0, 5)) {
+          try {
+            const d = await apiFetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&playlistId=${encodeURIComponent(pl.id)}&maxResults=25`);
+            plTracks.push(...parsePlaylistItems(d.items || []));
+          } catch {}
+        }
+        await fetch('/api/coldstart', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            liked: state.likedTracks || [],
+            playlist_tracks: plTracks,
+            playlist_names: (state.playlists || []).map(p => p.title),
+            auto_crawl: true
+          })
+        });
+      } catch {}
       await buildQuickPicks();
       updateAuthHeader(); render();
       showToast(`Witaj, ${state.channel?.snippet?.title || state.profile?.name}!`);
@@ -1955,7 +1974,9 @@ body { background-image: none !important; background-color: #07070a !important; 
     } catch {}
     if (fresh.length < 9) {
       const map = new Map();
-      [...fresh, ...(window.__baseQuickPicks || []), ...(state.likedTracks || []), ...DEMO_TRACKS].forEach(t => {
+      // Nie dorzucaj DEMO lofi w normalnym trybie — to jest zrodlo "poleca lo-fi gdy baza pusta".
+      const _fallbackPool = state.isDemo ? DEMO_TRACKS : [];
+      [...fresh, ...(window.__baseQuickPicks || []), ...(state.likedTracks || []), ..._fallbackPool].forEach(t => {
         if (t?.id && !map.has(t.id)) map.set(t.id, t);
       });
       const pool = Array.from(map.values());
@@ -2011,7 +2032,7 @@ body { background-image: none !important; background-color: #07070a !important; 
     const vp = document.getElementById('viewport');
     if (state.view === 'home') {
       const isConnected = !!(state.accessToken || state.isDemo);
-      const speedSource = state.quickPicks.length ? state.quickPicks : DEMO_TRACKS;
+      const speedSource = state.quickPicks.length ? state.quickPicks : (state.isDemo ? DEMO_TRACKS : []);
       const pages = [];
       for (let i = 0; i < speedSource.length; i += 9) pages.push(speedSource.slice(i, i + 9));
 
@@ -2115,6 +2136,16 @@ body { background-image: none !important; background-color: #07070a !important; 
           <div><div class="slider-row-head"><span>${__t('Energia sesji', 'Session energy')}</span><span class="slider-val-badge" id="lbl-eng">${state.aiSettings.energy}%</span></div><div id="sl-eng"></div></div>
           <div><div class="slider-row-head"><span>${__t('Dopasowanie BPM i tonacji', 'BPM & key match')}</span><span class="slider-val-badge" id="lbl-bpm">${state.aiSettings.bpmMatch}%</span></div><div id="sl-bpm"></div></div>
         </div>
+        <div class="section-header"><div class="section-title">${__t('Kwarantanna (nie lubiane)', 'Quarantine (disliked)')}</div></div>
+        <div class="ios27-glass" style="padding:12px;margin-bottom:12px">
+          <button class="mini-btn ios27-pill" onclick="__showQuarantine()">${__t('Pokaż kwarantannę', 'Show quarantine')}</button>
+          <div id="quarantine-list" style="margin-top:8px;font-size:12px"></div>
+        </div>
+        <div class="section-header"><div class="section-title">${__t('Plan analizy (cold-start)', 'Analysis plan (cold-start)')}</div></div>
+        <div class="ios27-glass" style="padding:12px;margin-bottom:12px">
+          <button class="mini-btn ios27-pill" onclick="__showColdstart()">${__t('Pokaż artystów wg ważności', 'Show ranked artists')}</button>
+          <div id="coldstart-list" style="margin-top:8px;font-size:12px"></div>
+        </div>
 `;
 
       const scheduleAiRecalc = () => {
@@ -2130,6 +2161,52 @@ body { background-image: none !important; background-color: #07070a !important; 
       createIos27Slider(document.getElementById('sl-bpm'), { value: state.aiSettings.bpmMatch, onInput: (v) => { state.aiSettings.bpmMatch = v; localStorage.setItem('pm_ai_bpm', v); document.getElementById('lbl-bpm').textContent = v + '%'; }, onChange: () => scheduleAiRecalc() });
     }
   }
+
+  window.__showQuarantine = async function () {
+    const box = document.getElementById('quarantine-list');
+    if (!box) return;
+    try {
+      const r = await fetch('/api/quarantine');
+      const d = await r.json();
+      const trs = d.tracks || [];
+      if (!trs.length) { box.innerHTML = `<div style="opacity:.6">${__t('Brak utworów w kwarantannie.', 'No quarantined tracks.')}</div>`; return; }
+      box.innerHTML = trs.slice(0, 60).map(t => {
+        const days = Math.max(0, Math.round(((t.cooldown_until || 0) - (d.now || 0)) / 86400));
+        return `<div style="display:flex;justify-content:space-between;gap:8px;padding:4px 0;border-bottom:1px solid rgba(255,255,255,.08)">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(t.artist || '')} — ${escapeHtml(t.title || '')} <span style="opacity:.5">(${t.skip_early_count}× skip, ${days}d)</span></span>
+          <button class="mini-btn ios27-pill" onclick="__restoreQuarantine('${escapeHtml(t.video_id)}')">${__t('Przywróć', 'Restore')}</button>
+        </div>`;
+      }).join('') + `<div style="margin-top:8px"><button class="mini-btn ios27-pill" onclick="__restoreQuarantine('')">${__t('Przywróć wszystko', 'Restore all')}</button></div>`;
+    } catch (e) { box.textContent = 'Błąd: ' + e.message; }
+  };
+
+  window.__restoreQuarantine = async function (vid) {
+    try {
+      await fetch('/api/quarantine/restore', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(vid ? { video_id: vid } : { all: true })
+      });
+      window.__showQuarantine?.();
+      showToast(__t('Przywrócono', 'Restored'));
+    } catch {}
+  };
+
+  window.__showColdstart = async function () {
+    const box = document.getElementById('coldstart-list');
+    if (!box) return;
+    try {
+      const r = await fetch('/api/coldstart/plan');
+      const d = await r.json();
+      const arts = d.artists || [];
+      if (!arts.length) { box.innerHTML = `<div style="opacity:.6">${__t('Brak danych — połącz konto YT i polub utwory.', 'No data — connect YT and like some tracks.')}</div>`; return; }
+      box.innerHTML = arts.slice(0, 40).map((a, i) =>
+        `<div style="display:flex;justify-content:space-between;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.06)">
+          <span>${i + 1}. ${escapeHtml(a.name)}</span>
+          <span style="opacity:.6">${a.freq}× ${a.crawled ? '✓' : '…'}</span>
+        </div>`
+      ).join('');
+    } catch (e) { box.textContent = 'Błąd: ' + e.message; }
+  };
 
   document.addEventListener('click', (e) => { if (!e.target.closest('.topbar-right')) toggleProfileMenu(false); });
 

@@ -399,6 +399,11 @@ def init_db():
             conn.commit()
         except Exception:
             pass
+        try:
+            conn.execute("ALTER TABLE favorite_artists ADD COLUMN freq INTEGER DEFAULT 0")
+            conn.commit()
+        except Exception:
+            pass
         conn.commit()
 
 
@@ -435,6 +440,13 @@ def record_event(payload: dict):
         cooldown_until = now + 14 * 86400  # 14 dni przerwy bez kary
     elif ev_type == "skip_dislike":
         cooldown_until = now + 180 * 86400
+    elif ev_type in ("skip_early", "skip_mood"):
+        # Quarantine: po 3 skipach tego utworu -> 30 dni bez rankingu, ale zapis zostaje
+        # w tracks_cache i events (model regret/bandit nadal sie uczy z negatywnego sygnalu).
+        with db_lock:
+            _row = conn.execute("SELECT skip_early_count, taste_score FROM tracks_cache WHERE video_id = ?", (vid,)).fetchone()
+        if _row and (int(_row[0] or 0) >= 3 or float(_row[1] or 0.0) <= -3.0):
+            cooldown_until = now + 30 * 86400
 
     with db_lock:
         conn.execute(
@@ -2226,14 +2238,117 @@ def _recommend_pro_impl(payload: dict):
     return {"tracks": picked, "engine": f"pro-v5-{bucket_name}", "time_bucket": bucket_name}
 
 
+# Cold-start: zbuduj ranking artystow z polubionych + playlist YT.
+# Liked wazy 2x, playlist tracks 1x. Zapisuje do tracks_cache (zeby mial z czego
+# liczyc i zeby model znal gust) i do favorite_artists.freq (kolejnosc analizy).
+def coldstart_from_yt(payload: dict):
+    liked = payload.get("liked") or []
+    playlist_tracks = payload.get("playlist_tracks") or []
+    playlist_names = payload.get("playlist_names") or []
+    auto_crawl = bool(payload.get("auto_crawl", True))
+    artist_freq = {}
+    seen_ids = set()
+
+    def _add_track(t, source):
+        vid = str(t.get("id") or t.get("video_id") or "").strip()
+        if not vid or vid in seen_ids:
+            return
+        seen_ids.add(vid)
+        title = str(t.get("title") or "").strip()
+        artist = str(t.get("artist") or "Nieznany").replace(" - Topic", "").strip()
+        thumb = str(t.get("thumb") or "").strip()
+        fb = str(t.get("fallbackThumb") or t.get("fallback_thumb") or "").strip()
+        if artist:
+            akey = artist.lower().strip()
+            w = 2 if source == "liked" else 1
+            artist_freq[akey] = artist_freq.get(akey, 0) + w
+        with db_lock:
+            try:
+                conn.execute(
+                    """INSERT INTO tracks_cache (video_id, title, artist, thumb, fallback_thumb, source)
+                       VALUES (?, ?, ?, ?, ?, ?)
+                       ON CONFLICT(video_id) DO UPDATE SET
+                         title = CASE WHEN excluded.title != '' THEN excluded.title ELSE tracks_cache.title END,
+                         artist = CASE WHEN excluded.artist != '' THEN excluded.artist ELSE tracks_cache.artist END,
+                         thumb = CASE WHEN excluded.thumb != '' THEN excluded.thumb ELSE tracks_cache.thumb END,
+                         fallback_thumb = CASE WHEN excluded.fallback_thumb != '' THEN excluded.fallback_thumb ELSE tracks_cache.fallback_thumb END""",
+                    (vid, title, artist, thumb, fb, source),
+                )
+            except Exception:
+                pass
+
+    for t in liked:
+        _add_track(t, "liked")
+    for t in playlist_tracks:
+        _add_track(t, "playlist")
+    with db_lock:
+        conn.commit()
+        for akey, freq in artist_freq.items():
+            conn.execute(
+                "INSERT INTO favorite_artists (artist_key, artist_name, crawled, ts, freq) VALUES (?, ?, 0, ?, ?) "
+                "ON CONFLICT(artist_key) DO UPDATE SET freq = excluded.freq, ts = excluded.ts",
+                (akey, akey, int(time.time()), int(freq)),
+            )
+        conn.commit()
+        rows = [dict(r) for r in conn.execute(
+            "SELECT artist_key, artist_name, freq, crawled FROM favorite_artists WHERE freq > 0 ORDER BY freq DESC, ts DESC LIMIT 100"
+        ).fetchall()]
+    ranked = [{"name": r["artist_name"], "freq": int(r["freq"] or 0), "crawled": bool(r["crawled"])} for r in rows]
+    queued = 0
+    if auto_crawl and ranked:
+        top = [r["name"] for r in ranked if not r["crawled"]][:30]
+        if top:
+            threading.Thread(target=worker.bootstrap_from_artists, args=(top, 30), daemon=True).start()
+            queued = len(top)
+    add_log("COLD", f"Cold-start: {len(seen_ids)} utworow, {len(ranked)} artystow, crawl={queued}")
+    return {"ok": True, "tracks_seen": len(seen_ids), "artists": ranked[:60], "crawl_started": queued}
+
+
+def get_coldstart_plan():
+    with db_lock:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT artist_key, artist_name, freq, crawled FROM favorite_artists WHERE freq > 0 ORDER BY freq DESC, ts DESC LIMIT 100"
+        ).fetchall()]
+    return {"ok": True, "artists": [{"name": r["artist_name"], "freq": int(r["freq"] or 0), "crawled": bool(r["crawled"])} for r in rows]}
+
+
+def get_quarantine():
+    now = int(time.time())
+    with db_lock:
+        rows = [dict(r) for r in conn.execute(
+            "SELECT video_id, title, artist, thumb, skip_early_count, taste_score, cooldown_until FROM tracks_cache WHERE COALESCE(cooldown_until, 0) > ? ORDER BY cooldown_until DESC LIMIT 200",
+            (now,),
+        ).fetchall()]
+    return {"ok": True, "tracks": rows, "now": now}
+
+
+def restore_quarantine(payload: dict):
+    vid = str(payload.get("video_id") or "").strip()
+    all_ = bool(payload.get("all", False))
+    with db_lock:
+        if all_:
+            conn.execute("UPDATE tracks_cache SET cooldown_until = 0, skip_early_count = 0, taste_score = 0 WHERE COALESCE(cooldown_until, 0) > ?", (int(time.time()),))
+        elif vid:
+            conn.execute("UPDATE tracks_cache SET cooldown_until = 0, skip_early_count = 0, taste_score = 0 WHERE video_id = ?", (vid,))
+        conn.commit()
+    return {"ok": True}
+
+
 def recommend_faza1_fallback(payload: dict):
     recent_ids = set(payload.get("recent_ids") or [])
     current_artist = str(payload.get("current_artist") or "").lower()
     discovery = int(payload.get("discovery") or 45)
     limit = int(payload.get("limit") or 5)
 
+    now = int(time.time())
     with db_lock:
-        rows = [dict(r) for r in conn.execute("SELECT * FROM tracks_cache WHERE skip_early_count < 2").fetchall()]
+        rows = [dict(r) for r in conn.execute(
+            "SELECT * FROM tracks_cache WHERE skip_early_count < 2 AND (COALESCE(cooldown_until, 0) <= ?)", (now,)
+        ).fetchall()]
+    if not rows:
+        # Wszystko w kwarantannie -> wroc do wszystkich (lepiej pokazac niz pustke) i zwroc mniej.
+        with db_lock:
+            rows = [dict(r) for r in conn.execute("SELECT * FROM tracks_cache").fetchall()]
     candidates = [r for r in rows if r["video_id"] not in recent_ids] or rows
     now = int(time.time())
     scored = []
@@ -2378,6 +2493,10 @@ class PulseHandler(SimpleHTTPRequestHandler):
             return self.send_json(get_user_rules())
         if path == "/api/ab-decision":
             return self.send_json(get_ab_decision())
+        if path == "/api/coldstart/plan":
+            return self.send_json(get_coldstart_plan())
+        if path == "/api/quarantine":
+            return self.send_json(get_quarantine())
         if path == "/api/worker-status":
             return self.send_json(worker.get_status())
         
@@ -2482,6 +2601,10 @@ class PulseHandler(SimpleHTTPRequestHandler):
             return self.send_json(add_user_rule(payload))
         if path == "/api/rules/delete":
             return self.send_json(del_user_rule(payload))
+        if path == "/api/coldstart":
+            return self.send_json(coldstart_from_yt(payload))
+        if path == "/api/quarantine/restore":
+            return self.send_json(restore_quarantine(payload))
         
         if path == "/api/translate":
             return self.send_json({"translated": translate_lines(payload.get("lines") or [], payload.get("target") or "pl")})
