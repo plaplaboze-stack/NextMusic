@@ -86,6 +86,10 @@ public class MainActivity extends Activity {
         LocalServer.ensureStarted(this);
 
         List<String> perms = new ArrayList<>();
+        // RECORD_AUDIO jest wymagane przez android.media.audiofx.Visualizer (real-time FFT na przycisku play).
+        // Wczesniej manifest je deklarowal, ale nikt o nie nie prosil -> hasHardwareVis zawsze false
+        // i animacja spadala na offline spec_b64 (analiza ~15s po starcie utworu).
+        if (checkSelfPermission("android.permission.RECORD_AUDIO") != 0) perms.add("android.permission.RECORD_AUDIO");
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != 0) perms.add("android.permission.POST_NOTIFICATIONS");
             if (checkSelfPermission("android.permission.READ_MEDIA_AUDIO") != 0) perms.add("android.permission.READ_MEDIA_AUDIO");
@@ -150,6 +154,14 @@ public class MainActivity extends Activity {
             requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 701);
         }
         webView.loadUrl("http://localhost:8000");
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == 101 || requestCode == 701) {
+            try { MediaKeepAliveService.tryReattachVisualizer(); } catch (Throwable ignored) {}
+        }
     }
 
     @Override protected void onUserLeaveHint() {

@@ -12,7 +12,7 @@ import time
 
 import numpy as np
 
-FEATURE_DIM = 8
+FEATURE_DIM = 9
 
 
 def features(audio_sim: float, fatigue: float, artist_pen: float, taste_sat: float,
@@ -26,6 +26,7 @@ def features(audio_sim: float, fatigue: float, artist_pen: float, taste_sat: flo
         math.log1p(max(0, s_cnt)) / 4.0,
         max(0.0, min(1.0, discovery)),
         1.0 if is_seed else 0.0,
+        1.0,  # bias (w[-1] inicjalizowane na -1.0)
     ], dtype=np.float64)
 
 

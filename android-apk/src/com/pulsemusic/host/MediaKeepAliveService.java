@@ -214,6 +214,17 @@ public class MediaKeepAliveService extends Service {
         }
     }
 
+    /** Re-bind Visualizer po przyznaniu RECORD_AUDIO (wywolywane z MainActivity.onRequestPermissionsResult). */
+    public static void tryReattachVisualizer() {
+        MediaKeepAliveService svc = instance;
+        if (svc == null) return;
+        if (!nativeMode || !nativePrepared) return;
+        try {
+            MediaPlayer mp = svc.mediaPlayer;
+            if (mp != null) svc.attachVisualizerIfPermitted(mp.getAudioSessionId());
+        } catch (Throwable ignored) {}
+    }
+
     private void releaseMediaPlayer() {
         nativePrepared = false;
         nativePlaying = false;

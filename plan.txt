@@ -18,3 +18,17 @@ ponad obecny `_recommend_pro_impl` (reczny `fit[]` + UCB-like hash bonus).
 [x] 12. Uruchom symulacje: baseline vs upgraded, metryki (skip -3pp, p25 completion +2.1pp, entropy +0.10)
 [x] 13. Testy jednostkowe bandit/regret/dpp (11 testow, OK)
 [x] 14. Commit + push
+
+NextMusic UX/Visualizer Fixes (P1)
+==================================
+
+[x] 15. Bug: animacja FFT na przycisku play w "Teraz odtwarzane" startowala dopiero po ~15 s
+      Przyczyna: MainActivity nie prosil o RECORD_AUDIO -> android.media.audiofx.Visualizer
+      zwracal PERMISSION_DENIED -> hasHardwareVis=false -> fallback na offline spec_b64,
+      ktory jest gotowy dopiero po pelnej analizie utworu (~15 s).
+      Fix: MainActivity prosi o RECORD_AUDIO w onCreate + onRequestPermissionsResult
+      -> MediaKeepAliveService.tryReattachVisualizer() (re-bind Visualizer po zgodzie).
+[x] 16. Glebka symulacja: 4 archetypy x 1 seed x 10 sesji x 8 pickow, ablacja
+      (baseline / no-bandit / no-regret / no-dpp / full), kalibracja regret (Brier/ECE).
+      Wynik: skip_rate 0.538 -> 0.484 (-5.4 pp), completion 0.537 -> 0.550,
+      Brier 0.260, ECE 0.132.
