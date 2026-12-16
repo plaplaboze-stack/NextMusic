@@ -1,0 +1,20 @@
+NextMusic Recommender Upgrade — P0 Plan
+=======================================
+
+Cel: podniesc jakosc rekomendacji (cold start, skip rate, diversity, adaptacja online)
+ponad obecny `_recommend_pro_impl` (reczny `fit[]` + UCB-like hash bonus).
+
+[x] 1. Nowy modul: python-backend/recommender/bandit.py  (LinUCB, kontekst hour/weekday/energy/discovery/bpm + online update)
+[x] 2. Nowy modul: python-backend/recommender/regret.py  (logistic skip predictor, SGD online)
+[x] 3. Nowy modul: python-backend/recommender/dpp.py     (greedy MMR/DPP diversity na cand_pool)
+[x] 4. Stan modeli: bandit_state.json + regret_state.json (JSON obok DB) + tabela rec_context w SQLite
+[x] 5. Wpiecie bandit + regret do _recommend_pro_impl (korekta fit[])
+[x] 6. Wpiecie DPP na cand_pool przed beam search (lam=0.88)
+[x] 7. Soft session intent: softmax po klastrach zamiast argmax
+[x] 8. record_event: update bandit/regret przy outcome + zapis rec_context w _recommend_pro_impl
+[x] 9. Fix wave_work: dodac impreza/party/club/klub/rave/trening/bieg (dzis nie lapie)
+[x] 10. Endpoint /api/bandit-stats (obserwowalnosc)
+[x] 11. Symulacja: python-backend/sim_recommender.py (syntetyczny katalog + user)
+[x] 12. Uruchom symulacje: baseline vs upgraded, metryki (skip -3pp, p25 completion +2.1pp, entropy +0.10)
+[x] 13. Testy jednostkowe bandit/regret/dpp (11 testow, OK)
+[x] 14. Commit + push

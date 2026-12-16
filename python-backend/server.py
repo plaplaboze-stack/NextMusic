@@ -13,6 +13,10 @@ from urllib.parse import parse_qs, quote, urlparse
 
 import numpy as np
 
+from recommender.bandit import LinUCBBandit, context_vector, cluster_delta, reward_from_outcome
+from recommender.regret import SkipRegretModel, features as regret_features
+from recommender.dpp import mmr_select
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "user_taste.db")
 SEEDS_PATH = os.path.join(BASE_DIR, "my_seeds.json")
@@ -253,6 +257,22 @@ class MusicVectorEngine:
 engine_lock = threading.Lock()
 engine = MusicVectorEngine()
 
+# Online models (bandit + regret) – persisted next to DB.
+BANDIT_PATH = os.path.join(BASE_DIR, "bandit_state.json")
+REGRET_PATH = os.path.join(BASE_DIR, "regret_state.json")
+bandit_model = LinUCBBandit.load(BANDIT_PATH, 1)
+regret_model = SkipRegretModel.load(REGRET_PATH)
+_model_lock = threading.Lock()
+
+
+def _save_models():
+    try:
+        with _model_lock:
+            bandit_model.save(BANDIT_PATH)
+            regret_model.save(REGRET_PATH)
+    except Exception:
+        pass
+
 
 def init_db():
     with db_lock:
@@ -324,6 +344,24 @@ def init_db():
                 payload_json TEXT NOT NULL,
                 ts INTEGER NOT NULL
             )
+        """)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS rec_context (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts INTEGER NOT NULL,
+                video_id TEXT NOT NULL,
+                cluster_idx INTEGER DEFAULT 0,
+                hour INTEGER,
+                weekday INTEGER,
+                energy INTEGER,
+                discovery INTEGER,
+                bpm_match INTEGER,
+                outcome TEXT DEFAULT '',
+                reward REAL DEFAULT 0.0
+            )
+        """)
+        conn.execute("""
+            CREATE INDEX IF NOT EXISTS idx_rec_context_video ON rec_context(video_id, ts)
         """)
         try:
             conn.execute("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''")
@@ -404,6 +442,29 @@ def record_event(payload: dict):
                 ),
             )
         conn.commit()
+
+    # Online learning: attribute outcome to the recently recommended context.
+    if vid:
+        try:
+            if ev_type in ("skip_early", "skip_mood", "skip_dislike", "skip_mid", "skip_late", "complete", "seek_back"):
+                comp = (pos / dur) if dur and dur > 0 else 0.0
+                comp = max(0.0, min(1.0, comp))
+                skipped = ev_type in ("skip_early", "skip_mood", "skip_dislike", "skip_mid")
+                with _model_lock:
+                    regret_model.update(vid, skipped)
+                    reward = reward_from_outcome(ev_type, comp)
+                    if bandit_model.update(vid, reward):
+                        bandit_model.dirty = True
+                    # persist outcome back to rec_context for observability/AB.
+                    with db_lock:
+                        conn.execute(
+                            "UPDATE rec_context SET outcome = ?, reward = ? WHERE id = (SELECT id FROM rec_context WHERE video_id = ? ORDER BY id DESC LIMIT 1)",
+                            (ev_type, reward, vid),
+                        )
+                        conn.commit()
+                _save_models()
+        except Exception as e:
+            add_log("ERR", f"online update: {e}")
 
 
 def save_seeds(payload: dict):
@@ -1498,6 +1559,11 @@ def _recommend_pro_impl(payload: dict):
     bucket_name, bucket_hours = get_time_bucket()
     placeholders = ",".join("?" for _ in bucket_hours)
     now = int(time.time())
+    _now_dt = datetime.now()
+    ctx_vec = context_vector(_now_dt.hour, _now_dt.weekday(), energy_slider, discovery, bpm_match)
+    with _model_lock:
+        bandit_model.ensure_arms(len(engine.clusters) if engine.clusters else 1)
+    cluster_bonus = cluster_delta(bandit_model, ctx_vec, 0, 0.0)  # per-cluster applied below
 
     with db_lock:
         cache_rows = {r["video_id"]: dict(r) for r in conn.execute("SELECT * FROM tracks_cache").fetchall()}
@@ -1600,8 +1666,22 @@ def _recommend_pro_impl(payload: dict):
     if s_norm > 1e-5:
         q_mert = q_session / s_norm
         if engine.clusters:
-            curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
-            q_mert = 0.84 * q_mert + 0.16 * engine.clusters[curr_cluster_idx]
+            # Soft session intent: weighted mixture of top clusters instead of hard argmax.
+            _cs = np.array([float(np.dot(c, q_mert)) for c in engine.clusters], dtype=np.float32)
+            _cs = _cs - float(np.max(_cs))
+            _cs = np.exp(_cs / 0.12)
+            _probs = _cs / (float(np.sum(_cs)) + 1e-9)
+            curr_cluster_idx = int(np.argmax(_probs))
+            _mix = np.zeros_like(engine.clusters[0], dtype=np.float32)
+            for _ci, _p in enumerate(_probs):
+                if _p > 0.05:
+                    _mix += float(_p) * engine.clusters[_ci]
+            _nm = float(np.linalg.norm(_mix))
+            if _nm > 1e-6:
+                _mix = _mix / _nm
+                q_mert = 0.78 * q_mert + 0.22 * _mix
+            else:
+                q_mert = 0.84 * q_mert + 0.16 * engine.clusters[curr_cluster_idx]
         if np.linalg.norm(q_long) > 1e-5: q_mert = 0.85 * q_mert + 0.15 * norm_v(q_long)
         if np.linalg.norm(q_time) > 1e-5: q_mert = 0.88 * q_mert + 0.12 * norm_v(q_time)
     elif np.linalg.norm(q_long) > 1e-5:
@@ -1751,7 +1831,21 @@ def _recommend_pro_impl(payload: dict):
             (int(hashlib.md5(vid.encode("utf-8")).hexdigest()[:8], 16) % 1000) / 1000.0
         )
 
-        fit[i] = float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc - fatigue - artist_pen + expl
+        # Regret: predict P(skip) and demote before showing.
+        _p_skip = 0.0
+        if regret_model.n > 0:
+            _xf = regret_features(float(audio_sim[i]), fatigue, artist_pen, taste_sat,
+                                  p_cnt, s_cnt, d_norm, bool(engine.is_seed[i]))
+            _p_skip = regret_model.predict(_xf)
+
+        # Bandit per-cluster bonus (cluster of this track, soft via max cluster dot).
+        _cb = 0.0
+        if engine.clusters and bandit_model.n_arms > 1:
+            _tr_cl = int(np.argmax([float(np.dot(c, engine.mert[i])) for c in engine.clusters]))
+            _cb = cluster_delta(bandit_model, ctx_vec, _tr_cl, 0.12)
+
+        fit[i] = (float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc
+                  - fatigue - artist_pen + expl - 1.15 * _p_skip + _cb)
 
     alt_cluster = engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)] if len(engine.clusters) >= 2 else None
     order = np.argsort(fit)[::-1]
@@ -1767,11 +1861,19 @@ def _recommend_pro_impl(payload: dict):
                 in_p.add(ix)
                 if len(cand_pool) >= 170: break
 
+    # DPP/MMR pre-selection: keep diversity in the top pool before beam search.
+    if cand_pool and engine.mert is not None:
+        _raw = [(int(ix), float(fit[ix])) for ix in cand_pool]
+        _pre = mmr_select(_raw, engine.mert, min(len(_raw), 64), lam=0.88)
+        if _pre:
+            cand_pool = _pre
+
     wave_std = [-0.04, 0.0, 0.11, 0.08, 0.02, -0.09]
     wave_night = [-0.03, -0.05, -0.02, -0.06, -0.08, -0.04]
     wave_work = [0.02, 0.06, 0.10, 0.12, 0.07, 0.01]
     pt_low = prompt_text.lower()
-    active_wave = wave_work if any(w in pt_low for w in ("workout", "szyb", "energi")) else (wave_night if (bucket_name == "noc" or any(w in pt_low for w in ("sen", "chill", "relaks"))) else wave_std)
+    _work_words = ("workout", "szyb", "energi", "impreza", "party", "club", "klub", "rave", "trening", "bieg")
+    active_wave = wave_work if any(w in pt_low for w in _work_words) else (wave_night if (bucket_name == "noc" or any(w in pt_low for w in ("sen", "chill", "relaks"))) else wave_std)
 
     start_prev = engine.id_to_idx.get(trans_from_id) if (trans_from_id and trans_from_id != rejected_id) else None
     beams = [{"path": [], "arts": [], "prev": start_prev, "score": 0.0}]
@@ -1857,6 +1959,34 @@ def _recommend_pro_impl(payload: dict):
             "fallbackThumb": f"https://i.ytimg.com/vi/{m['id']}/hqdefault.jpg",
             "reason": reason, "target_volume": engine.target_volume(engine.loudness[best_i]),
         })
+    # Remember impressions for online learning (bandit + regret) and log context.
+    try:
+        with db_lock:
+            for t in picked:
+                vid = str(t.get("id") or "")
+                if not vid:
+                    continue
+                _ix = engine.id_to_idx.get(vid)
+                _cl = curr_cluster_idx
+                if _ix is not None and engine.clusters:
+                    _cl = int(np.argmax([float(np.dot(c, engine.mert[_ix])) for c in engine.clusters]))
+                conn.execute(
+                    "INSERT INTO rec_context (ts, video_id, cluster_idx, hour, weekday, energy, discovery, bpm_match) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (now, vid, _cl, _now_dt.hour, _now_dt.weekday(), energy_slider, discovery, bpm_match),
+                )
+                with _model_lock:
+                    bandit_model.remember(vid, min(_cl, bandit_model.n_arms - 1), ctx_vec, now)
+                    if regret_model.n > 0 and _ix is not None:
+                        _cr = cache_rows.get(vid)
+                        _pc = _cr["play_count"] if _cr else 0
+                        _sc = _cr["skip_early_count"] if _cr else 0
+                        _ts = float(_cr["taste_score"]) if _cr else 0.0
+                        _xf = regret_features(float(audio_sim[_ix]), 0.0, 0.0, math.tanh(_ts / 12.0),
+                                              _pc, _sc, d_norm, bool(engine.is_seed[_ix]))
+                        regret_model.remember(vid, _xf, now)
+            conn.commit()
+    except Exception as e:
+        add_log("ERR", f"rec_context: {e}")
     return {"tracks": picked, "engine": f"pro-v5-{bucket_name}", "time_bucket": bucket_name}
 
 
@@ -1987,6 +2117,11 @@ class PulseHandler(SimpleHTTPRequestHandler):
             except Exception as e:
                 add_log("ERR", f"analysis-details blad: {e}")
                 return self.send_json({"error": str(e)}, status=500)
+        if path == "/api/bandit-stats":
+            with _model_lock:
+                b = bandit_model.to_dict()
+                r = regret_model.to_dict()
+            return self.send_json({"bandit_arms": b.get("n_arms"), "bandit_pulls": b.get("pulls"), "regret_n": r.get("n"), "regret_w": r.get("w")})
         if path == "/api/worker-status":
             return self.send_json(worker.get_status())
         

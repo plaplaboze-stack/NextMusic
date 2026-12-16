@@ -30,3 +30,7 @@ node_modules/
 __pycache__/
 *.pyc
 .DS_Store
+
+# Stan online modeli rekomendacji (lokalny, per-user)
+bandit_state.json
+regret_state.json
