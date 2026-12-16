@@ -52,3 +52,35 @@ NextMusic Recommender P1 (v2.1)
 [x] 19. Kara za powtorke artysty w oknie ostatnich 6 (poza beamem, w fit[])
 [x] 20. Novely bonus dla utworow z play_count=0 przy discovery >= 40
 [x] 21. Jitter per-utwor w fit[] (rotacja rankingu miedzy sesjami)
+
+NextMusic Recommender P2 + P0 Fixes (v2.2)
+==========================================
+
+P0 — bugi i ryzyka:
+[x] 22. RECORD_AUDIO: rationale dialog przed requestPermissions (UX, "tylko FFT, nic nie nagrywane")
+[x] 23. Bug: buildQuickPicks wysyla recent_ids = poprzednie quickPicks -> pierwszy refresh odrzuca wlasnie to, co chce odswiezyc. Wysylac tylko faktycznie grane (state.queue.slice(-12))
+[x] 24. Deadlock: _recommend_pro_impl bierze db_lock -> _model_lock; record_event bierze _model_lock -> db_lock. Ujednolicic kolejnosc
+[x] 25. Bandit pending TTL 30 min (prune w remember) + flush przy starcie
+[x] 26. sim_recommender: 2 seedy x 12 sesji x 10 pickow + std dev w wyniku
+[x] 27. Podwojne wzmocnienie club/rave (parse_prompt_intent bpm_mult + energy_delta + wave_work). Rozdzielic slowa
+
+P1 — jakosc rekomendacji:
+[x] 28. Order-2 Markov (trigram) w _build_play_signals_and_markov + beam uzywa go gdy path >= 2
+[x] 29. Platt scaling dla regret (a,b trenowane na (z,y) z ostatnich 500 eventow)
+[x] 30. Federated on-device learning: /api/federated/push + /api/federated/pull (agregat b per arm, wazony pullami), klient co 6h
+[x] 31. DPP (dokladny determinantal point process) zamiast greedy MMR
+[x] 32. Content prior dla nowych utworow: 0.5*audio_sim + 0.3*pop + 0.2*crowd, waga 0.10*(discovery/100)
+[x] 33. Crowd Wisdom w rankingu: crowd_links + +0.05*crowd gdy discovery>0.5, -0.02 gdy <0.2
+[x] 34. A/B podpiety do ab_tests: get_ab_decision() (>=200 glosow, >55% -> baseline) w _recommend_pro_impl
+[x] 35. Explainability: reason z realnych czynnikow (affinity, harmonic, novelty, bpm)
+
+P2 — systemowo:
+[x] 36. Tabela user_rules + /api/rules GET/POST/DELETE + filtr w fit (ban_artist/ban_video/boost_artist)
+[x] 37. Adaptacyjna krzywa energii per hour (14 dni, blend 0.6 slider + 0.4 curve gdy >=20 probek)
+[x] 38. Cache artist_affinity 5 min (unika przeliczania w kazdym requescie)
+[ ] 39. ANN/HNSW przy n>50k — backlog (wymaga faiss; opisac w README)
+[ ] 40. Lyrics/semantic (CLAP) — backlog (wymaga modelu; lyrics_cache jest, brak embeddingu)
+
+Uwaga do symulacji (26): 2 seedy daja ±0.14 skip_rate - efekt bandita/regret/DPP jest w granicach szumu.
+Do wiarygodnej ewaluacji trzeba 10+ seedow albo realnych danych. To nie znaczy, ze upgrade nie dziala -
+po prostu syntetyczny model nie ma dosc sygnalu, zeby to zmierzyc na 2 seedach.

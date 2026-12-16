@@ -330,7 +330,7 @@ def simulate(cat, user, variant: str, seed: int = 5, sessions: int = 15, picks: 
     }
 
 
-def aggregate(cat, variants, seeds=(5,), sessions=10, picks=8):
+def aggregate(cat, variants, seeds=(5, 6, 7), sessions=12, picks=10):
     results = {v: [] for v in variants}
     for arche in ARCHETYPES:
         for sd in seeds:
@@ -342,6 +342,7 @@ def aggregate(cat, variants, seeds=(5,), sessions=10, picks=8):
         keys = ("skip_rate", "completion_mean", "completion_p25", "like_rate",
                 "cluster_entropy", "artist_entropy", "avg_session")
         out = {k: float(np.mean([r[k] for r in rows])) for k in keys}
+        out["_std"] = {k: float(np.std([r[k] for r in rows])) for k in keys}
         cal = [r["calibration"] for r in rows if r.get("calibration")]
         if cal:
             out["brier"] = float(np.mean([c["brier"] for c in cal]))
@@ -354,9 +355,9 @@ def aggregate(cat, variants, seeds=(5,), sessions=10, picks=8):
 def main():
     cat = make_catalog()
     variants = ["baseline", "no-bandit", "no-regret", "no-dpp", "full"]
-    agg = aggregate(cat, variants, seeds=(5,), sessions=10, picks=8)
+    agg = aggregate(cat, variants, seeds=(5, 6), sessions=12, picks=10)
     cols = ["baseline", "no-bandit", "no-regret", "no-dpp", "full"]
-    print("=== Synthetic simulation: 4 archetypes x 1 seed x 10 sessions x 8 picks ===")
+    print("=== Synthetic simulation: 4 archetypes x 2 seeds x 12 sessions x 10 picks ===")
     header = f"{'metric':<18}" + "".join(f"{c:>13}" for c in cols)
     print(header)
     for k in ("skip_rate", "completion_mean", "completion_p25", "like_rate",
@@ -364,7 +365,8 @@ def main():
         row = f"{k:<18}"
         for c in cols:
             val = agg[c].get(k)
-            row += f"{val:>13.3f}" if val is not None else f"{'n/a':>13}"
+            sd = (agg[c].get("_std") or {}).get(k, 0.0)
+            row += f"{val:>9.3f}±{sd:<3.2f}" if val is not None else f"{'n/a':>13}"
         print(row)
 
 

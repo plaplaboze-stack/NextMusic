@@ -94,7 +94,25 @@ public class MainActivity extends Activity {
             if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != 0) perms.add("android.permission.POST_NOTIFICATIONS");
             if (checkSelfPermission("android.permission.READ_MEDIA_AUDIO") != 0) perms.add("android.permission.READ_MEDIA_AUDIO");
         } else if (checkSelfPermission("android.permission.READ_EXTERNAL_STORAGE") != 0) perms.add("android.permission.READ_EXTERNAL_STORAGE");
-        if (!perms.isEmpty()) requestPermissions(perms.toArray(new String[0]), 101);
+        if (!perms.isEmpty()) {
+            // UX (P0 #22): najpierw wytlumacz po co RECORD_AUDIO, dopiero potem systemowy dialog.
+            boolean needRationale = checkSelfPermission("android.permission.RECORD_AUDIO") != 0
+                && !getSharedPreferences("pm_prefs", MODE_PRIVATE).getBoolean("record_audio_rationale_shown", false);
+            if (needRationale) {
+                getSharedPreferences("pm_prefs", MODE_PRIVATE).edit().putBoolean("record_audio_rationale_shown", true).apply();
+                new AlertDialog.Builder(this)
+                    .setTitle("Analiza widma na żywo")
+                    .setMessage("NextMusic prosi o mikrofon tylko po to, żeby narysować równoczesne słupki FFT na przycisku Odtwarzaj (Android Visualizer API wymaga tego uprawnienia). Nic nie jest nagrywane ani wysyłane.")
+                    .setPositiveButton("OK", (d, w) -> requestPermissions(perms.toArray(new String[0]), 101))
+                    .setNegativeButton("Pomiń", (d, w) -> {
+                        perms.remove("android.permission.RECORD_AUDIO");
+                        if (!perms.isEmpty()) requestPermissions(perms.toArray(new String[0]), 101);
+                    })
+                    .show();
+            } else {
+                requestPermissions(perms.toArray(new String[0]), 101);
+            }
+        }
 
         AudioManager am = (AudioManager) getSystemService(Context.AUDIO_SERVICE);
         if (Build.VERSION.SDK_INT >= 29 && am != null) try { am.setAllowedCapturePolicy(AudioAttributes.ALLOW_CAPTURE_BY_ALL); } catch (Throwable ignored) {}

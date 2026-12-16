@@ -5709,6 +5709,33 @@ window.addEventListener('pm-lang-changed', () => {
     }
   }, 2000);
 
+  // P1 #30: klient federated learning - co 6h push lokalnego b, co 6h pull+blend.
+  (function () {
+    const FED_KEY = 'pm_fed_last_v1';
+    async function fedSync() {
+      try {
+        const last = Number(localStorage.getItem(FED_KEY) || 0);
+        if (Date.now() - last < 6 * 3600 * 1000) return;
+        const r = await fetch('/api/bandit-stats');
+        if (!r.ok) return;
+        const stats = await r.json();
+        const nArms = Number(stats.bandit_arms || 0);
+        if (nArms <= 0) return;
+        const pulls = stats.bandit_pulls || [];
+        const push = await fetch('/api/federated/push', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ n_arms: nArms, b: stats.bandit_b || [], pulls })
+        });
+        if (push.ok) {
+          await fetch('/api/federated/blend', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+          localStorage.setItem(FED_KEY, String(Date.now()));
+        }
+      } catch {}
+    }
+    setTimeout(fedSync, 5000);
+    setInterval(fedSync, 60 * 60 * 1000);
+  })();
+
   window.__onYtMusicCookiesReady = function () {
     window.showToast?.(window.__t?.('Połączono historię YT Music!', 'YT Music history connected!') || 'Połączono historię YT Music!');
     window.dispatchEvent(new Event('pm-view-sync'));

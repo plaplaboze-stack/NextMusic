@@ -99,12 +99,18 @@ class LinUCBBandit:
         return int(np.argmax(scores))
 
     def remember(self, video_id: str, arm: int, ctx: np.ndarray, ts: int = None):
+        now = int(ts or time.time())
         with self._lock:
-            self.pending[str(video_id)] = (int(arm), np.asarray(ctx, dtype=np.float64), int(ts or time.time()))
-            # bound memory
-            if len(self.pending) > 2000:
-                for k in list(self.pending.keys())[: len(self.pending) - 2000]:
-                    self.pending.pop(k, None)
+            self.pending[str(video_id)] = (int(arm), np.asarray(ctx, dtype=np.float64), now)
+            # P0 #25: TTL 30 min + cap 2000 (prune wg wieku i rozmiaru)
+            if len(self.pending) > 2000 or (self.pending and (len(self.pending) % 64 == 0)):
+                cutoff = now - 1800
+                for k in list(self.pending.keys()):
+                    if self.pending.get(k, (0, None, 0))[2] < cutoff:
+                        self.pending.pop(k, None)
+                if len(self.pending) > 2000:
+                    for k in list(self.pending.keys())[: len(self.pending) - 2000]:
+                        self.pending.pop(k, None)
 
     def update(self, video_id: str, reward: float):
         with self._lock:

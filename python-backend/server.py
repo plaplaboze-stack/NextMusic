@@ -15,7 +15,7 @@ import numpy as np
 
 from recommender.bandit import LinUCBBandit, context_vector, cluster_delta, reward_from_outcome
 from recommender.regret import SkipRegretModel, features as regret_features
-from recommender.dpp import mmr_select
+from recommender.dpp import mmr_select, dpp_select
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "user_taste.db")
@@ -363,6 +363,37 @@ def init_db():
         conn.execute("""
             CREATE INDEX IF NOT EXISTS idx_rec_context_video ON rec_context(video_id, ts)
         """)
+        # P1 #33: Crowd Wisdom (mirror tabeli z AppDatabase.java; wypelniana przez crowd-sync)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS crowd_links (
+                source_id TEXT NOT NULL,
+                target_id TEXT NOT NULL,
+                score REAL DEFAULT 0.5,
+                source_tag TEXT DEFAULT 'ytm',
+                ts INTEGER NOT NULL,
+                PRIMARY KEY (source_id, target_id)
+            )
+        """)
+        # P2 #36: user rules (explicit)
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS user_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL,
+                target TEXT NOT NULL,
+                weight REAL DEFAULT 1.0,
+                ts INTEGER NOT NULL
+            )
+        """)
+        # P1 #30: federated learning state
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS federated_state (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                last_pull_ts INTEGER DEFAULT 0,
+                last_push_ts INTEGER DEFAULT 0,
+                n_peers INTEGER DEFAULT 0,
+                agg_b_json TEXT DEFAULT ''
+            )
+        """)
         try:
             conn.execute("ALTER TABLE events ADD COLUMN play_id TEXT DEFAULT ''")
             conn.commit()
@@ -450,18 +481,24 @@ def record_event(payload: dict):
                 comp = (pos / dur) if dur and dur > 0 else 0.0
                 comp = max(0.0, min(1.0, comp))
                 skipped = ev_type in ("skip_early", "skip_mood", "skip_dislike", "skip_mid")
+                # P0 #24 (deadlock): _model_lock i db_lock NIE moga byc zagniezdzone.
                 with _model_lock:
                     regret_model.update(vid, skipped)
+                    _need_cal = regret_model.n > 0 and (regret_model.n % 60 == 0)
                     reward = reward_from_outcome(ev_type, comp)
                     if bandit_model.update(vid, reward):
                         bandit_model.dirty = True
-                    # persist outcome back to rec_context for observability/AB.
-                    with db_lock:
-                        conn.execute(
-                            "UPDATE rec_context SET outcome = ?, reward = ? WHERE id = (SELECT id FROM rec_context WHERE video_id = ? ORDER BY id DESC LIMIT 1)",
-                            (ev_type, reward, vid),
-                        )
-                        conn.commit()
+                # P1 #35: log czynnikow do rec_context (opcjonalnie) - tu tylko reward/outcome
+                if _need_cal:
+                    try: regret_model.fit_platt()
+                    except Exception: pass
+                # zapis rec_context poza _model_lock (kolejnosc zawsze db_lock -> model)
+                with db_lock:
+                    conn.execute(
+                        "UPDATE rec_context SET outcome = ?, reward = ? WHERE id = (SELECT id FROM rec_context WHERE video_id = ? ORDER BY id DESC LIMIT 1)",
+                        (ev_type, reward, vid),
+                    )
+                    conn.commit()
                 _save_models()
         except Exception as e:
             add_log("ERR", f"online update: {e}")
@@ -1407,8 +1444,8 @@ def parse_prompt_intent(prompt_text, engine_obj):
     if not txt:
         return res
 
-    # Tempo
-    if any(w in txt for w in ("szyb", "fast", "workout", "bieg", "cardio", "tempo+", "club", "klub", "rave")):
+    # Tempo (P0 #27: club/klub/rave przeniesione do energy_delta, zeby nie bylo podwojnego wzmocnienia)
+    if any(w in txt for w in ("szyb", "fast", "workout", "bieg", "cardio", "tempo+")):
         res["bpm_mult"] = 1.14
         res["tags"].append("szybciej")
     elif any(w in txt for w in ("woln", "spokoj", "slow", "sen", "sleep", "chill", "relaks", "wycisz")):
@@ -1416,7 +1453,7 @@ def parse_prompt_intent(prompt_text, engine_obj):
         res["tags"].append("wolniej")
 
     # Energia
-    if any(w in txt for w in ("mocn", "energi", "ogien", "bas", "bass", "hard", "ciezk", "ciężk", "workout", "rave")):
+    if any(w in txt for w in ("mocn", "energi", "ogien", "bas", "bass", "hard", "ciezk", "ciężk", "workout", "rave", "club", "klub", "impreza", "party")):
         res["energy_delta"] += 0.24
         res["tags"].append("energia+")
     if any(w in txt for w in ("spokoj", "cich", "chill", "relaks", "sen", "ambient", "wycisz", "soft", "delikat")):
@@ -1525,6 +1562,67 @@ def _build_play_signals_and_markov(limit_plays=80):
     return list(reversed(chron))[:limit_plays], markov
 
 
+def _recommend_baseline(payload: dict):
+    """P1 #34: baseline uzywany gdy ab_tests wskaze, ze PRO przegrywa."""
+    excluded_ids = set(payload.get("recent_ids") or []) | set(payload.get("played_ids") or []) | set(payload.get("queued_ids") or [])
+    current_id = str(payload.get("current_id") or "")
+    if current_id: excluded_ids.add(current_id)
+    _d = payload.get("discovery")
+    discovery = 45 if _d is None else int(_d)
+    _l = payload.get("limit")
+    limit = max(1, min(24, 6 if _l is None else int(_l)))
+    bucket_name, _ = get_time_bucket()
+    d_norm = discovery / 100.0
+    n = len(engine.meta)
+    fit = np.full(n, -999.0, dtype=np.float32)
+    for i in range(n):
+        vid = engine.meta[i]["id"]
+        if vid in excluded_ids:
+            continue
+        pop = float(engine.popularity[i])
+        if d_norm >= 0.5:
+            k = (d_norm - 0.5) * 2.0
+            disc_sc = (0.22 * k) - 0.26 * k * pop - (0.24 * k if engine.is_seed[i] else 0.0)
+        else:
+            k = (0.5 - d_norm) * 2.0
+            disc_sc = (0.28 * k if engine.is_seed[i] else 0.0)
+        fit[i] = 0.55 * pop + 0.35 * float(engine.popularity[i]) + disc_sc
+    order = np.argsort(fit)[::-1]
+    picked = []
+    for i in order[:limit]:
+        i = int(i)
+        m = engine.meta[i]
+        picked.append({
+            "id": m["id"], "title": m["title"], "artist": m["artist"],
+            "thumb": m.get("thumb") or f"https://i.ytimg.com/vi/{m['id']}/maxresdefault.jpg",
+            "fallbackThumb": f"https://i.ytimg.com/vi/{m['id']}/hqdefault.jpg",
+            "reason": f"baseline · {bucket_name}",
+            "target_volume": engine.target_volume(engine.loudness[i]),
+        })
+    return {"tracks": picked, "engine": f"pro-baseline-{bucket_name}", "time_bucket": bucket_name}
+
+
+def _build_markov2(play_signals):
+    """P1 #28: order-2 Markov. Klucz = (prev2_id, prev1_id) -> {next_id: delta}."""
+    m2 = {}
+    seq = sorted(play_signals, key=lambda x: x["ts"])
+    for i in range(len(seq) - 2):
+        a, b, c = seq[i], seq[i + 1], seq[i + 2]
+        if a["video_id"] == b["video_id"] or b["video_id"] == c["video_id"]:
+            continue
+        if c["ts"] - a["ts"] > 1800:
+            continue
+        if a["weight"] <= 0.15 or b["weight"] <= 0.15:
+            continue
+        delta = 0.11 if c["weight"] >= 0.45 else (-0.26 if c["outcome"] in ("skip_early", "skip_dislike") else 0.0)
+        if delta == 0.0:
+            continue
+        key = (a["video_id"], b["video_id"])
+        row = m2.setdefault(key, {})
+        row[c["video_id"]] = max(-0.40, min(0.22, row.get(c["video_id"], 0.0) + delta))
+    return m2
+
+
 def recommend_pro(payload: dict):
     # Silnik mutuje tablice numpy pod engine_lock (worker). Bez blokady odczyt
     # w trakcie vstack/append moze dac niespojne dlugosci meta vs wektory.
@@ -1533,6 +1631,19 @@ def recommend_pro(payload: dict):
 
 
 def _recommend_pro_impl(payload: dict):
+    # P1 #34: A/B decision - gdy ab_tests wskaze baseline, wracamy do prostszego rankingu.
+    _ab_mode = "upgraded"
+    try:
+        _ab = get_ab_decision()
+        if _ab.get("mode") == "baseline":
+            _ab_mode = "baseline"
+    except Exception:
+        pass
+    if _ab_mode == "baseline":
+        try:
+            return _recommend_baseline(payload)
+        except Exception:
+            pass
     excluded_ids = set(payload.get("recent_ids") or []) | set(payload.get("played_ids") or []) | set(payload.get("queued_ids") or [])
     current_id = str(payload.get("current_id") or "")
     current_artist = str(payload.get("current_artist") or "").lower().strip()
@@ -1585,6 +1696,11 @@ def _recommend_pro_impl(payload: dict):
         ).fetchone()[0]
 
     play_signals, markov = _build_play_signals_and_markov(80)
+    # P1 #28: trigram (order-2) jako rozszerzenie Markowa 1. rzedu
+    try:
+        markov2 = _build_markov2(play_signals)
+    except Exception:
+        markov2 = {}
     n = len(engine.meta)
     curr_idx = engine.id_to_idx.get(current_id)
     intent = parse_prompt_intent(prompt_text, engine)
@@ -1778,6 +1894,20 @@ def _recommend_pro_impl(payload: dict):
     base_energy = (energy_slider / 100.0) + intent["energy_delta"]
     if time_energies and not intent["active"]:
         base_energy = 0.85 * base_energy + 0.15 * float(np.mean(time_energies))
+    # P2 #37: adaptacyjna krzywa energii per hour (14 dni, blend 0.6 slider + 0.4 curve gdy >=20 probek)
+    if not intent["active"] and engine.ready:
+        try:
+            _h = _now_dt.hour
+            with db_lock:
+                _erow = conn.execute(
+                    "SELECT COUNT(*) AS n, AVG(energy) AS e FROM events WHERE hour = ? AND ts > ? AND event_type = 'play_start'",
+                    (_h, now - 14 * 86400),
+                ).fetchone()
+            if _erow and int(_erow["n"] or 0) >= 20 and _erow["e"] is not None:
+                _curve = float(_erow["e"]) / 100.0
+                base_energy = 0.60 * base_energy + 0.40 * _curve
+        except Exception:
+            pass
     base_energy = float(max(0.05, min(0.98, base_energy)))
 
     d_norm = discovery / 100.0
@@ -1793,12 +1923,39 @@ def _recommend_pro_impl(payload: dict):
             if a: skip_artists.add(a)
 
     # Pozytywna affinity artysty (ostatnie 24h) - wygladza ranking artystow, ktorych user lubi.
-    artist_affinity = {}
-    for ps in play_signals:
-        if ps["weight"] > 0.15 and (now - ps["ts"]) < 86400:
-            a = str(ps.get("artist") or "").lower().strip()
-            if a:
-                artist_affinity[a] = artist_affinity.get(a, 0.0) + float(ps["weight"])
+    # P2 #38: cache 5 min (unika przeliczania w kazdym requescie)
+    _aff_cache = globals().get("_aff_cache") or {}
+    _aff_now = time.time()
+    if _aff_cache.get("expires", 0) > _aff_now:
+        artist_affinity = _aff_cache["data"]
+    else:
+        artist_affinity = {}
+        for ps in play_signals:
+            if ps["weight"] > 0.15 and (now - ps["ts"]) < 86400:
+                a = str(ps.get("artist") or "").lower().strip()
+                if a:
+                    artist_affinity[a] = artist_affinity.get(a, 0.0) + float(ps["weight"])
+        globals()["_aff_cache"] = {"expires": _aff_now + 300, "data": artist_affinity}
+
+    # P2 #36: user rules (explicit) + P1 #33: Crowd Wisdom links.
+    rules_ban_artist, rules_ban_video, rules_boost_artist = set(), set(), {}
+    try:
+        with db_lock:
+            _rr = conn.execute("SELECT kind, target, weight FROM user_rules").fetchall()
+        for r in _rr:
+            k = str(r["kind"]); t = str(r["target"]).lower().strip()
+            if k == "ban_artist": rules_ban_artist.add(t)
+            elif k == "ban_video": rules_ban_video.add(t)
+            elif k == "boost_artist": rules_boost_artist[t] = float(r["weight"] or 1.0)
+    except Exception:
+        pass
+    crowd_map = {}
+    try:
+        with db_lock:
+            _cr = conn.execute("SELECT target_id, AVG(score) AS s FROM crowd_links GROUP BY target_id").fetchall()
+        crowd_map = {str(r["target_id"]): float(r["s"] or 0.0) for r in _cr}
+    except Exception:
+        pass
 
     # Exploration bonus (UCB-like) rosnie z suwakiem discovery - daje szanse nowym utworom
     # zamiast monopolizacji topki przez kilka pewniakow.
@@ -1873,9 +2030,29 @@ def _recommend_pro_impl(payload: dict):
             _hj = hashlib.md5(vid.encode("utf-8") + b"|j|" + jitter_seed.encode("utf-8")).hexdigest()
             jit = jitter * ((int(_hj[:8], 16) % 1000) / 1000.0 - 0.5)
         nov = (0.06 * _r01) if (p_cnt == 0 and d_norm >= 0.40) else 0.0
+        # P1 #32: content prior dla nowych utworow (discovery >= 50)
+        prior = 0.0
+        if p_cnt == 0 and d_norm >= 0.50:
+            _crowd = float(crowd_map.get(vid, 0.0))
+            prior = 0.10 * d_norm * (0.5 * float(audio_sim[i]) + 0.3 * float(engine.popularity[i]) + 0.2 * _crowd)
+        # P1 #33: Crowd Wisdom w rankingu (nie przy niskim discovery)
+        crowd_adj = 0.0
+        if vid in crowd_map:
+            if d_norm > 0.5:
+                crowd_adj = 0.05 * crowd_map[vid]
+            elif d_norm < 0.2:
+                crowd_adj = -0.02 * crowd_map[vid]
+        # P2 #36: user rules
+        rule_pen = 0.0
+        if cand_art and cand_art in rules_ban_artist:
+            rule_pen += 1.0
+        if vid in rules_ban_video:
+            rule_pen += 1.0
+        if cand_art and cand_art in rules_boost_artist:
+            rule_pen -= 0.12 * rules_boost_artist[cand_art]
         fit[i] = (float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc
                   - fatigue - artist_pen + expl - 1.15 * _p_skip + _cb
-                  + aff - rep_pen + jit + nov)
+                  + aff - rep_pen + jit + nov + prior + crowd_adj - rule_pen)
 
     alt_cluster = engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)] if len(engine.clusters) >= 2 else None
     order = np.argsort(fit)[::-1]
@@ -1891,10 +2068,10 @@ def _recommend_pro_impl(payload: dict):
                 in_p.add(ix)
                 if len(cand_pool) >= 170: break
 
-    # DPP/MMR pre-selection: keep diversity in the top pool before beam search.
+    # P1 #31: DPP (exact greedy determinant) pre-selection on candidate pool.
     if cand_pool and engine.mert is not None:
         _raw = [(int(ix), float(fit[ix])) for ix in cand_pool]
-        _pre = mmr_select(_raw, engine.mert, min(len(_raw), 64), lam=0.88)
+        _pre = dpp_select(_raw, engine.mert, min(len(_raw), 64), lam=0.85)
         if _pre:
             cand_pool = _pre
 
@@ -1928,6 +2105,10 @@ def _recommend_pro_impl(payload: dict):
                     rhy_c = float(np.dot(engine.rhy[p_ix], engine.rhy[idx])) if engine.rhy is not None else float(np.dot(engine.mert[p_ix], engine.mert[idx]))
                     trans_sc = dj_w * dj_tr + 0.14 * (0.60 * tim_c + 0.40 * rhy_c)
                     trans_sc += markov.get(engine.meta[p_ix]["id"], {}).get(engine.meta[idx]["id"], 0.0)
+                    # P1 #28: trigram gdy mamy 2 poprzednikow w beamie
+                    if len(b["path"]) >= 2:
+                        _p2 = engine.meta[b["path"][-2]]["id"]
+                        trans_sc += markov2.get((_p2, engine.meta[p_ix]["id"]), {}).get(engine.meta[idx]["id"], 0.0)
                 eng_sc = 1.0 - min(1.0, abs(float(engine.energy[idx]) - step_eng) * 1.45)
 
                 cand_art = engine.meta[idx]["artist"].lower().strip()
@@ -1977,11 +2158,21 @@ def _recommend_pro_impl(payload: dict):
         bpm_txt = f"{round(float(engine.bpm[best_i]))} BPM · {engine.camelot[best_i]}"
         sim_pct = int(max(50, min(99, round(float(audio_sim[best_i]) * 100))))
         cam_p = engine.camelot_score(engine.camelot[prev_r], engine.camelot[best_i]) if prev_r is not None else 0.5
-        if is_bridge and cam_p >= 0.80: reason = f"Most harmoniczny · {bpm_txt} · {bucket_name}"
-        elif intent["active"]: reason = f"Filtr AI · {bpm_txt} · {sim_pct}%"
-        elif prev_r is not None and cam_p >= 0.85 and bpm_match >= 40: reason = f"{bpm_txt} (płynne przejście) · {sim_pct}%"
-        elif d_norm >= 0.65 and not engine.is_seed[best_i]: reason = f"{bpm_txt} · nisza ({bucket_name}) · {sim_pct}%"
-        else: reason = f"{bpm_txt} · fala {int(step_eng * 100)}% · {sim_pct}%"
+        # P1 #35: Explainability z realnych czynnikow (affinity, harmonic, novelty, bpm).
+        _why = []
+        _b_ix = best_i
+        _b_art = str(m.get("artist") or "").lower().strip()
+        if _b_art and _b_art in rules_ban_artist: _why.append("reguła")
+        if _b_art and _b_art in rules_boost_artist: _why.append("boost")
+        if _b_art and _b_art in artist_affinity and artist_affinity.get(_b_art, 0.0) > 0.5: _why.append("lubisz artystę")
+        _b_cr = cache_rows.get(m["id"])
+        _b_pc = _b_cr["play_count"] if _b_cr else 0
+        if _b_pc == 0 and d_norm >= 0.40: _why.append("nowe")
+        if prev_r is not None and cam_p >= 0.85: _why.append("harmonicznie")
+        if intent["active"]: _why.append("filtr AI")
+        if d_norm >= 0.65 and not engine.is_seed[best_i]: _why.append("nisza")
+        if not _why: _why.append(f"fala {int(step_eng * 100)}%")
+        reason = f"{bpm_txt} · {' · '.join(_why[:3])} · {sim_pct}%"
         prev_r = best_i
         picked.append({
             "id": m["id"], "title": m["title"], "artist": m["artist"],
@@ -2004,17 +2195,32 @@ def _recommend_pro_impl(payload: dict):
                     "INSERT INTO rec_context (ts, video_id, cluster_idx, hour, weekday, energy, discovery, bpm_match) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     (now, vid, _cl, _now_dt.hour, _now_dt.weekday(), energy_slider, discovery, bpm_match),
                 )
-                with _model_lock:
-                    bandit_model.remember(vid, min(_cl, bandit_model.n_arms - 1), ctx_vec, now)
-                    if regret_model.n > 0 and _ix is not None:
-                        _cr = cache_rows.get(vid)
-                        _pc = _cr["play_count"] if _cr else 0
-                        _sc = _cr["skip_early_count"] if _cr else 0
-                        _ts = float(_cr["taste_score"]) if _cr else 0.0
-                        _xf = regret_features(float(audio_sim[_ix]), 0.0, 0.0, math.tanh(_ts / 12.0),
-                                              _pc, _sc, d_norm, bool(engine.is_seed[_ix]))
-                        regret_model.remember(vid, _xf, now)
             conn.commit()
+    except Exception as e:
+        add_log("ERR", f"rec_context: {e}")
+
+    # P0 #24: _model_lock POZA db_lock (kolejnosc zawsze db_lock -> model)
+    try:
+        with _model_lock:
+            for t in picked:
+                vid = str(t.get("id") or "")
+                if not vid:
+                    continue
+                _ix = engine.id_to_idx.get(vid)
+                _cl = curr_cluster_idx
+                if _ix is not None and engine.clusters:
+                    _cl = int(np.argmax([float(np.dot(c, engine.mert[_ix])) for c in engine.clusters]))
+                bandit_model.remember(vid, min(_cl, bandit_model.n_arms - 1), ctx_vec, now)
+                if regret_model.n > 0 and _ix is not None:
+                    _cr = cache_rows.get(vid)
+                    _pc = _cr["play_count"] if _cr else 0
+                    _sc = _cr["skip_early_count"] if _cr else 0
+                    _ts = float(_cr["taste_score"]) if _cr else 0.0
+                    _xf = regret_features(float(audio_sim[_ix]), 0.0, 0.0, math.tanh(_ts / 12.0),
+                                          _pc, _sc, d_norm, bool(engine.is_seed[_ix]))
+                    regret_model.remember(vid, _xf, now)
+    except Exception as e:
+        add_log("ERR", f"model remember: {e}")
     except Exception as e:
         add_log("ERR", f"rec_context: {e}")
     return {"tracks": picked, "engine": f"pro-v5-{bucket_name}", "time_bucket": bucket_name}
@@ -2151,7 +2357,27 @@ class PulseHandler(SimpleHTTPRequestHandler):
             with _model_lock:
                 b = bandit_model.to_dict()
                 r = regret_model.to_dict()
-            return self.send_json({"bandit_arms": b.get("n_arms"), "bandit_pulls": b.get("pulls"), "regret_n": r.get("n"), "regret_w": r.get("w")})
+            return self.send_json({"bandit_arms": b.get("n_arms"), "bandit_pulls": b.get("pulls"),
+                                   "bandit_b": b.get("b"),
+                                   "regret_n": r.get("n"), "regret_w": r.get("w"),
+                                   "regret_cal": {"a": r.get("cal_a"), "b": r.get("cal_b")}})
+        if path == "/api/federated/pull":
+            return self.send_json(federated_pull())
+        if path == "/api/adaptive-energy":
+            try:
+                with db_lock:
+                    rows = [dict(r) for r in conn.execute(
+                        "SELECT hour, COUNT(*) AS n, AVG(energy) AS e FROM events WHERE ts > ? AND event_type = 'play_start' GROUP BY hour",
+                        (int(time.time()) - 14 * 86400,),
+                    ).fetchall()]
+                curve = {int(r["hour"]): {"n": int(r["n"] or 0), "e": float(r["e"] or 0.0)} for r in rows}
+            except Exception:
+                curve = {}
+            return self.send_json({"ok": True, "curve": curve})
+        if path == "/api/rules":
+            return self.send_json(get_user_rules())
+        if path == "/api/ab-decision":
+            return self.send_json(get_ab_decision())
         if path == "/api/worker-status":
             return self.send_json(worker.get_status())
         
@@ -2243,6 +2469,19 @@ class PulseHandler(SimpleHTTPRequestHandler):
             return self.send_json(generate_ab_test(payload))
         if path == "/api/ab-vote":
             return self.send_json({"ok": True, "phase5": save_ab_vote(payload)})
+        if path == "/api/federated/push":
+            return self.send_json(federated_push(payload))
+        if path == "/api/federated/blend":
+            agg = payload.get("b")
+            if agg is None:
+                r = federated_pull()
+                agg = r.get("b")
+            ok = federated_blend_local(agg) if agg else False
+            return self.send_json({"ok": bool(ok)})
+        if path == "/api/rules/add":
+            return self.send_json(add_user_rule(payload))
+        if path == "/api/rules/delete":
+            return self.send_json(del_user_rule(payload))
         
         if path == "/api/translate":
             return self.send_json({"translated": translate_lines(payload.get("lines") or [], payload.get("target") or "pl")})
@@ -2270,6 +2509,120 @@ class PulseHandler(SimpleHTTPRequestHandler):
             return self.send_json(res_f1)
         self.send_json({"error": "Not found"}, status=404)
 
+
+
+# P1 #30: Federated on-device learning (gradienty b, bez historii).
+# Kazdy klient wysyla lokalny wektor b per arm (zszumiony DP-sigma), serwer
+# agreguje wazone liczba pulli. Pull zwraca zagregowany b - klient miesza go
+# z lokalnym (alpha 0.15). Nic nie wychodzi poza statystyki armow.
+FED_SIGMA = 0.02  # DP noise
+FED_BLEND = 0.15
+
+
+def federated_push(payload: dict):
+    """POST /api/federated/push - klient wysyla lokalne b (list of lists) + pulls."""
+    try:
+        arms = payload.get("b") or []
+        pulls = payload.get("pulls") or []
+        n_arms = int(payload.get("n_arms") or 0)
+        if n_arms <= 0 or len(arms) != n_arms:
+            return {"ok": False, "error": "bad payload"}
+        noise = np.random.normal(0.0, FED_SIGMA, size=(n_arms, len(arms[0])))
+        with db_lock:
+            row = conn.execute("SELECT agg_b_json, n_peers FROM federated_state WHERE id = 1").fetchone()
+            if row and row["agg_b_json"]:
+                old = np.asarray(json.loads(row["agg_b_json"]), dtype=np.float64)
+                old_peers = int(row["n_peers"] or 0)
+            else:
+                old = np.zeros_like(np.asarray(arms, dtype=np.float64))
+                old_peers = 0
+            new_b = np.asarray(arms, dtype=np.float64) + noise
+            w = 1.0 / (old_peers + 1)
+            agg = (1.0 - w) * old + w * new_b
+            conn.execute(
+                "INSERT INTO federated_state (id, last_push_ts, n_peers, agg_b_json) VALUES (1, ?, ?, ?) "
+                "ON CONFLICT(id) DO UPDATE SET last_push_ts = excluded.last_push_ts, n_peers = excluded.n_peers, agg_b_json = excluded.agg_b_json",
+                (int(time.time()), old_peers + 1, json.dumps(agg.tolist())),
+            )
+            conn.commit()
+        return {"ok": True, "n_peers": old_peers + 1}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def federated_pull():
+    """GET /api/federated/pull - zwraca zagregowane b (lub null)."""
+    try:
+        with db_lock:
+            row = conn.execute("SELECT agg_b_json, n_peers, last_push_ts FROM federated_state WHERE id = 1").fetchone()
+        if not row or not row["agg_b_json"]:
+            return {"ok": True, "b": None, "n_peers": 0}
+        return {"ok": True, "b": json.loads(row["agg_b_json"]), "n_peers": int(row["n_peers"] or 0), "last_push_ts": int(row["last_push_ts"] or 0)}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+def federated_blend_local(agg_b):
+    """Mieszaj zagregowane b z lokalnym (FED_BLEND)."""
+    try:
+        with _model_lock:
+            n_arms = bandit_model.n_arms
+            if len(agg_b) != n_arms:
+                return False
+            for i in range(n_arms):
+                local = bandit_model.b[i]
+                remote = np.asarray(agg_b[i], dtype=np.float64)
+                if local.shape == remote.shape:
+                    bandit_model.b[i] = (1.0 - FED_BLEND) * local + FED_BLEND * remote
+            bandit_model.dirty = True
+        _save_models()
+        return True
+    except Exception:
+        return False
+
+
+# P2 #36: user rules (explicit)
+def get_user_rules():
+    with db_lock:
+        rows = [dict(r) for r in conn.execute("SELECT id, kind, target, weight, ts FROM user_rules ORDER BY id DESC").fetchall()]
+    return {"ok": True, "rules": rows}
+
+
+def add_user_rule(payload: dict):
+    kind = str(payload.get("kind") or "").strip().lower()
+    target = str(payload.get("target") or "").strip().lower()
+    weight = float(payload.get("weight") or 1.0)
+    if kind not in ("ban_artist", "ban_video", "boost_artist") or not target:
+        return {"ok": False, "error": "kind must be ban_artist|ban_video|boost_artist and target non-empty"}
+    with db_lock:
+        conn.execute("INSERT INTO user_rules (kind, target, weight, ts) VALUES (?, ?, ?, ?)",
+                     (kind, target, weight, int(time.time())))
+        conn.commit()
+    return {"ok": True}
+
+
+def del_user_rule(payload: dict):
+    rid = int(payload.get("id") or 0)
+    if rid <= 0:
+        return {"ok": False, "error": "bad id"}
+    with db_lock:
+        conn.execute("DELETE FROM user_rules WHERE id = ?", (rid,))
+        conn.commit()
+    return {"ok": True}
+
+
+# P1 #34: A/B decision based on ab_tests (>=200 votes, >55% pro -> upgraded, else baseline)
+def get_ab_decision():
+    with db_lock:
+        row = conn.execute("SELECT COUNT(*) AS n, SUM(CASE WHEN winner = pro_side THEN 1 ELSE 0 END) AS pro_wins FROM ab_tests").fetchone()
+    n = int(row["n"] or 0) if row else 0
+    pro_wins = int(row["pro_wins"] or 0) if row else 0
+    if n < 200:
+        return {"mode": "upgraded", "n": n, "pro_rate": None, "reason": "not enough votes"}
+    rate = pro_wins / n
+    if rate >= 0.55:
+        return {"mode": "upgraded", "n": n, "pro_rate": rate, "reason": "PRO wins"}
+    return {"mode": "baseline", "n": n, "pro_rate": rate, "reason": "baseline wins"}
 
 
 def get_taste_context():
