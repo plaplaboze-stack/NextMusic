@@ -99,12 +99,15 @@ public class BackgroundWorker {
 
     public void enqueue(JSONObject tr) {
         String vid = tr.optString("id", tr.optString("video_id", ""));
-        if (vid.isEmpty() || AudioAnalyzer.isBadSfx(tr.optString("artist"), tr.optString("title")) || !seenIds.add(vid)) return;
-        if (q.offer(tr)) {
-            db.queueDb("add", vid, tr);
-            synchronized (pendingSnap) {
-                try { pendingSnap.add(new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("source", tr.optString("_source_tag", "odkrywanie"))); } catch (Throwable ignored) {}
-            }
+        if (vid.isEmpty() || AudioAnalyzer.isBadSfx(tr.optString("artist"), tr.optString("title")) || seenIds.contains(vid)) return;
+        // Kolejnosc: najpierw probujemy wrzucic do kolejki, dopiero potem oznaczamy jako widziany.
+        // Wczesniej seenIds.add() bylo PRZED q.offer(), wiec przy pelnej kolejce (1500) utwor
+        // byl oznaczany jako przetworzony, ale nigdy nie trafial do analizy ani do DB.
+        if (!q.offer(tr)) return;
+        seenIds.add(vid);
+        db.queueDb("add", vid, tr);
+        synchronized (pendingSnap) {
+            try { pendingSnap.add(new JSONObject().put("id", vid).put("title", tr.optString("title")).put("artist", tr.optString("artist", "Nieznany")).put("thumb", tr.optString("thumb")).put("source", tr.optString("_source_tag", "odkrywanie"))); } catch (Throwable ignored) {}
         }
     }
 

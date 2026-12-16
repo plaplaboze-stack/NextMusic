@@ -1601,18 +1601,43 @@ body { background-image: none !important; background-color: #07070a !important; 
     const list = [];
     const addUnique = (arr) => {
       for (const t of arr) {
-        if (!seen.has(t.id)) { seen.add(t.id); list.push(t); }
+        if (t?.id && !seen.has(t.id)) { seen.add(t.id); list.push(t); }
         if (list.length >= 27) break;
       }
     };
-    addUnique(state.likedTracks);
-    if (list.length < 18 && state.playlists.length) {
-      for (const pl of state.playlists.slice(0, 2)) {
-        try {
-          const data = await apiFetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&playlistId=${encodeURIComponent(pl.id)}&maxResults=20`);
-          addUnique(parsePlaylistItems(data.items || []));
-          if (list.length >= 27) break;
-        } catch {}
+    // 1) Aplikacja: lokalny silnik rekomendacji (z suwakami sesji) uklada szybki wybor.
+    try {
+      const res = await fetch('/api/recommend', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mood: window.__activeHomeMood || 'Wszystko',
+          current_id: '',
+          current_artist: '',
+          recent_ids: (state.quickPicks || []).map(t => t.id).filter(Boolean),
+          discovery: state.aiSettings?.discovery ?? 45,
+          energy: state.aiSettings?.energy ?? 65,
+          bpm_match: state.aiSettings?.bpmMatch ?? 80,
+          lang: window.__getLang?.() || 'pl',
+          limit: 24
+        })
+      });
+      if (res.ok) {
+        const d = await res.json();
+        addUnique(d.tracks || []);
+      }
+    } catch {}
+    // 2) Fallback (tylko gdy lokalny silnik dal za malo): polubione + playlisty YT.
+    if (list.length < 18) {
+      addUnique(state.likedTracks);
+      if (list.length < 18 && state.playlists.length) {
+        for (const pl of state.playlists.slice(0, 2)) {
+          try {
+            const data = await apiFetch(`https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&playlistId=${encodeURIComponent(pl.id)}&maxResults=20`);
+            addUnique(parsePlaylistItems(data.items || []));
+            if (list.length >= 27) break;
+          } catch {}
+        }
       }
     }
     state.quickPicks = list;
@@ -2090,7 +2115,8 @@ body { background-image: none !important; background-color: #07070a !important; 
         clearTimeout(window.__sliderRecalcTimer);
         window.__sliderRecalcTimer = setTimeout(() => {
           window.fetchAiRecommendations?.({ replaceAiTail: true, skipTrigger: 'sliders' });
-          window.__onNiszaChanged?.();
+          if (typeof window.__onNiszaChanged === 'function') window.__onNiszaChanged();
+          else window.refreshQuickPicks?.();
         }, 240);
       };
       createIos27Slider(document.getElementById('sl-disc'), { value: state.aiSettings.discovery, onInput: (v) => { state.aiSettings.discovery = v; localStorage.setItem('pm_ai_disc', v); document.getElementById('lbl-disc').textContent = v + '%'; }, onChange: () => scheduleAiRecalc() });

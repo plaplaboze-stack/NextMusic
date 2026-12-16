@@ -14,7 +14,7 @@ mkdir -p build/flat build/gen build/classes build/dex
 rm -rf build/flat/* build/classes/* build/dex/* build/unsigned.apk
 aapt2 compile res/mipmap-xxxhdpi/ic_launcher.png -o build/flat/
 aapt2 link -o build/unsigned.apk --manifest AndroidManifest.xml -A assets -I "$ANDROID_JAR" --java build/gen build/flat/*.flat
-javac -source 11 -target 11 -cp "$ANDROID_JAR" -d build/classes src/com/pulsemusic/host/*.java build/gen/com/pulsemusic/host/R.java
+javac -encoding UTF-8 -source 11 -target 11 -cp "$ANDROID_JAR" -d build/classes src/com/pulsemusic/host/*.java build/gen/com/pulsemusic/host/R.java
 d8 --min-api 26 --lib "$ANDROID_JAR" --output build/dex $(find build/classes -name '*.class')
 (cd build/dex && zip -j ../unsigned.apk classes.dex)
 if command -v zipalign >/dev/null 2>&1; then

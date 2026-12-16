@@ -1,3 +1,4 @@
+import hashlib
 import json
 import math
 import os
@@ -49,7 +50,7 @@ def list_local_audio():
                     artist = parts[0].strip() if len(parts) == 2 else "Lokalna biblioteka"
                     title = parts[1].strip() if len(parts) == 2 else name
                     items.append({
-                        "id": "local_" + str(abs(hash(real))),
+                        "id": "local_" + hashlib.md5(real.encode("utf-8")).hexdigest()[:16],
                         "title": title,
                         "artist": artist,
                         "audioUrl": "/api/local-file?path=" + quote(real),
@@ -115,6 +116,9 @@ class MusicVectorEngine:
         self.popularity = None
         self.is_seed = None
         self.clusters = []
+        self.clusters_tim = []
+        self.clusters_rhy = []
+        self.clusters_mel = []
         self.load()
 
     def load(self):
@@ -170,23 +174,45 @@ class MusicVectorEngine:
         seed_idxs = np.where(self.is_seed)[0]
         if len(seed_idxs) < 3:
             seed_idxs = np.arange(len(self.meta))
+        if len(seed_idxs) == 0 or len(self.meta) == 0:
+            self.clusters = []
+            self.clusters_tim, self.clusters_rhy, self.clusters_mel = [], [], []
+            return
         vecs = self.mert[seed_idxs]
         k = min(max_k, max(1, len(vecs) // 4))
+        labels = np.zeros(len(seed_idxs), dtype=int)
         if k <= 1:
             c = vecs.mean(axis=0)
             self.clusters = [c / (np.linalg.norm(c) + 1e-9)]
-            return
-        rng = np.random.default_rng(42)
-        centroids = vecs[rng.choice(len(vecs), size=k, replace=False)].copy()
-        for _ in range(10):
-            sims = vecs @ centroids.T
-            labels = np.argmax(sims, axis=1)
-            for j in range(k):
-                pts = vecs[labels == j]
-                if len(pts) > 0:
-                    c = pts.mean(axis=0)
-                    centroids[j] = c / (np.linalg.norm(c) + 1e-9)
-        self.clusters = [centroids[j] for j in range(k)]
+        else:
+            rng = np.random.default_rng(42)
+            centroids = vecs[rng.choice(len(vecs), size=k, replace=False)].copy()
+            for _ in range(10):
+                sims = vecs @ centroids.T
+                labels = np.argmax(sims, axis=1)
+                for j in range(k):
+                    pts = vecs[labels == j]
+                    if len(pts) > 0:
+                        c = pts.mean(axis=0)
+                        centroids[j] = c / (np.linalg.norm(c) + 1e-9)
+            self.clusters = [centroids[j] for j in range(k)]
+
+        # Multi-space centroidy (ulepszaja cold start bez sesji):
+        # kazdy klaster dostaje tez centroid w przestrzeni timbre/rhythm/melody.
+        self.clusters_tim = [None] * len(self.clusters)
+        self.clusters_rhy = [None] * len(self.clusters)
+        self.clusters_mel = [None] * len(self.clusters)
+        for j in range(len(self.clusters)):
+            pts_mask = labels == j
+            if not np.any(pts_mask):
+                continue
+            sub = seed_idxs[pts_mask]
+            for mat, out in ((self.tim, self.clusters_tim), (self.rhy, self.clusters_rhy), (self.mel, self.clusters_mel)):
+                if mat is None:
+                    continue
+                c = mat[sub].mean(axis=0)
+                nm = float(np.linalg.norm(c)) + 1e-9
+                out[j] = c / nm
 
     @staticmethod
     def camelot_score(c1: str, c2: str) -> float:
@@ -319,9 +345,12 @@ def record_event(payload: dict):
     fb_thumb = str(payload.get("fallback_thumb") or "")
     pos = float(payload.get("position_sec") or 0.0)
     dur = float(payload.get("duration_sec") or 0.0)
-    disc = int(payload.get("discovery") or 45)
-    eng = int(payload.get("energy") or 65)
-    bpm = int(payload.get("bpm_match") or 80)
+    _disc = payload.get("discovery")
+    _eng = payload.get("energy")
+    _bpm = payload.get("bpm_match")
+    disc = 45 if _disc is None else int(_disc)
+    eng = 65 if _eng is None else int(_eng)
+    bpm = 80 if _bpm is None else int(_bpm)
     meta = json.dumps(payload.get("meta") or {}, ensure_ascii=False)
     # Jeśli użytkownik szybko pominął utwór, który wcześniej lubił -> zamień na skip_mood (bez psucia stałego gustu!)
     if ev_type == "skip_early" and vid:
@@ -476,38 +505,44 @@ def generate_ab_test(payload: dict):
     if seed_id not in engine.id_to_idx:
         seed_id = engine.meta[0]["id"]
 
-    # Zestaw 1: Pełny silnik PRO v4
+    with engine_lock:
+        seed_meta = dict(engine.meta[engine.id_to_idx[seed_id]])
+        seed_artist = seed_meta.get("artist", "")
+
+    _d = payload.get("discovery"); _e = payload.get("energy"); _b = payload.get("bpm_match")
     pro_res = recommend_pro({
         "current_id": seed_id,
-        "current_artist": engine.meta[engine.id_to_idx[seed_id]]["artist"],
+        "current_artist": seed_artist,
         "recent_ids": [seed_id],
-        "discovery": payload.get("discovery", 55),
-        "energy": payload.get("energy", 65),
-        "bpm_match": payload.get("bpm_match", 85),
+        "discovery": 55 if _d is None else _d,
+        "energy": 65 if _e is None else _e,
+        "bpm_match": 85 if _b is None else _b,
         "limit": 6,
     })["tracks"]
 
     # Zestaw 2: Symulacja klasycznego algorytmu (głównie popularność + brak Camelota/fali/skipów)
-    s_idx = engine.id_to_idx[seed_id]
-    s_mert = engine.mert[s_idx]
-    sims = engine.mert @ s_mert
-    classic_scores = 0.55 * sims + 0.45 * engine.popularity
-    order = np.argsort(classic_scores)[::-1]
-    classic_tracks = []
-    for idx in order:
-        m = engine.meta[int(idx)]
-        if m["id"] == seed_id:
-            continue
-        classic_tracks.append({
-            "id": m["id"],
-            "title": m["title"],
-            "artist": m["artist"],
-            "thumb": m.get("thumb") or f"https://i.ytimg.com/vi/{m['id']}/maxresdefault.jpg",
-            "fallbackThumb": f"https://i.ytimg.com/vi/{m['id']}/hqdefault.jpg",
-            "meta_info": f"{round(float(engine.bpm[int(idx)]))} BPM · {engine.camelot[int(idx)]} · pop {int(engine.popularity[int(idx)]*100)}%",
-        })
-        if len(classic_tracks) >= 6:
-            break
+    with engine_lock:
+        s_idx = engine.id_to_idx[seed_id]
+        s_mert = engine.mert[s_idx]
+        sims = engine.mert @ s_mert
+        classic_scores = 0.55 * sims + 0.45 * engine.popularity
+        order = np.argsort(classic_scores)[::-1]
+        classic_tracks = []
+        for idx in order:
+            idx = int(idx)
+            m = engine.meta[idx]
+            if m["id"] == seed_id:
+                continue
+            classic_tracks.append({
+                "id": m["id"],
+                "title": m["title"],
+                "artist": m["artist"],
+                "thumb": m.get("thumb") or f"https://i.ytimg.com/vi/{m['id']}/maxresdefault.jpg",
+                "fallbackThumb": f"https://i.ytimg.com/vi/{m['id']}/hqdefault.jpg",
+                "meta_info": f"{round(float(engine.bpm[idx]))} BPM · {engine.camelot[idx]} · pop {int(engine.popularity[idx]*100)}%",
+            })
+            if len(classic_tracks) >= 6:
+                break
 
     # Dodaj meta_info do pro_res dopiero do ujawnienia po głosowaniu
     pro_clean = []
@@ -518,7 +553,7 @@ def generate_ab_test(payload: dict):
 
     pro_side = random.choice(["A", "B"])
     return {
-        "seed": engine.meta[s_idx],
+        "seed": seed_meta,
         "pro_side": pro_side,
         "set_a": pro_clean if pro_side == "A" else classic_tracks,
         "set_b": classic_tracks if pro_side == "A" else pro_clean,
@@ -714,15 +749,18 @@ def get_ytm():
 
 def worker_queue_db(op, vid=None, item=None):
     with db_lock:
-        if op == "add" and vid and item:
-            conn.execute("INSERT OR REPLACE INTO worker_pending (video_id, payload_json, ts) VALUES (?, ?, ?)", (vid, json.dumps(item, ensure_ascii=False), int(time.time())))
-            conn.commit()
-        elif op == "del" and vid:
-            conn.execute("DELETE FROM worker_pending WHERE video_id = ?", (vid,))
-            conn.commit()
-        elif op == "load":
-            rows = conn.execute("SELECT payload_json FROM worker_pending ORDER BY ts ASC").fetchall()
-            return [json.loads(r[0]) for r in rows]
+        try:
+            if op == "add" and vid and item:
+                conn.execute("INSERT OR REPLACE INTO worker_pending (video_id, payload_json, ts) VALUES (?, ?, ?)", (vid, json.dumps(item, ensure_ascii=False), int(time.time())))
+                conn.commit()
+            elif op == "del" and vid:
+                conn.execute("DELETE FROM worker_pending WHERE video_id = ?", (vid,))
+                conn.commit()
+            elif op == "load":
+                rows = conn.execute("SELECT payload_json FROM worker_pending ORDER BY ts ASC").fetchall()
+                return [json.loads(r[0]) for r in rows]
+        except Exception as e:
+            add_log("ERR", f"worker_queue_db({op}): {e}")
     return []
 
 def artist_db_handler(action, artist_name):
@@ -1184,7 +1222,9 @@ def get_analysis_details():
                 })
 
     # Statystyki całego indeksu (histogram BPM + Top tonacje Camelota)
-    overview = {"bpm_bins": [], "top_camelots": [], "avg_bpm": 0, "avg_energy_pct": 0, "avg_loudness_db": 0, "clusters_count": len(engine.clusters)}
+    with engine_lock:
+        clusters_count = len(engine.clusters)
+    overview = {"bpm_bins": [], "top_camelots": [], "avg_bpm": 0, "avg_energy_pct": 0, "avg_loudness_db": 0, "clusters_count": clusters_count}
     if engine.ready and len(engine.meta) > 0:
         with engine_lock:
             bpms = engine.bpm
@@ -1355,7 +1395,7 @@ def parse_prompt_intent(prompt_text, engine_obj):
 def _build_play_signals_and_markov(limit_plays=80):
     with db_lock:
         rows = [dict(r) for r in conn.execute(
-            "SELECT ts, hour, event_type, video_id, artist, COALESCE(play_id, '') AS play_id FROM events WHERE video_id != '' ORDER BY id DESC LIMIT 260"
+            "SELECT ts, hour, event_type, video_id, artist, position_sec, duration_sec, COALESCE(play_id, '') AS play_id FROM events WHERE video_id != '' ORDER BY id DESC LIMIT 260"
         ).fetchall()]
     rows.reverse()
     groups, by_pid, legacy = [], {}, {}
@@ -1364,13 +1404,13 @@ def _build_play_signals_and_markov(limit_plays=80):
         if pid:
             g = by_pid.get(pid)
             if g is None:
-                g = {"video_id": vid, "artist": r["artist"] or "", "ts": ts, "hour": r["hour"], "evs": set()}
+                g = {"video_id": vid, "artist": r["artist"] or "", "ts": ts, "hour": r["hour"], "evs": set(), "pos": 0.0, "dur": 0.0}
                 by_pid[pid] = g
                 groups.append(g)
         else:
             g = legacy.get(vid)
             if g is None or et in ("play_start", "manual_play") or (ts - g["ts"] > 900):
-                g = {"video_id": vid, "artist": r["artist"] or "", "ts": ts, "hour": r["hour"], "evs": set()}
+                g = {"video_id": vid, "artist": r["artist"] or "", "ts": ts, "hour": r["hour"], "evs": set(), "pos": 0.0, "dur": 0.0}
                 legacy[vid] = g
                 groups.append(g)
         if r["artist"]:
@@ -1378,11 +1418,21 @@ def _build_play_signals_and_markov(limit_plays=80):
         if ts >= g["ts"]:
             g["ts"], g["hour"] = ts, r["hour"]
         g["evs"].add(et)
+        # Najwyzsza zarejestrowana pozycja w tej sesji sluchania = przyblizony "wysluchany %"
+        try:
+            p = float(r["position_sec"] or 0.0)
+            d = float(r["duration_sec"] or 0.0)
+            if p > g["pos"]: g["pos"] = p
+            if d > g["dur"]: g["dur"] = d
+        except Exception:
+            pass
 
     chron = []
     for g in groups:
         evs = g["evs"]
         is_exp = bool(evs & {"manual_play", "queue_add", "seek_back"})
+        comp = (g["pos"] / g["dur"]) if g["dur"] > 0 else 0.0
+        comp = max(0.0, min(1.0, comp))
         if "skip_dislike" in evs: out, w = "skip_dislike", -1.40
         elif "skip_mood" in evs: out, w = "skip_mood", -1.15
         elif "skip_early" in evs: out, w = "skip_early", -0.90
@@ -1393,11 +1443,13 @@ def _build_play_signals_and_markov(limit_plays=80):
             if "queue_add" in evs: w += 0.90
             if "seek_back" in evs: w += 1.10
             if "complete" in evs: w += 0.90
-            elif "skip_late" in evs: w += 0.50
-            if w == 0.0 and "play_start" in evs: w = 0.08
+            elif "skip_late" in evs:
+                # Nuans: skip_late na 95% to prawie complete, na 60% to ledwo polowa.
+                w += 0.50 * (0.35 + 0.65 * comp)
+            if w == 0.0 and "play_start" in evs: w = 0.08 + 0.05 * comp
             w = min(1.85, w)
             out = "complete" if "complete" in evs else ("skip_late" if "skip_late" in evs else "play_start")
-        chron.append({"video_id": g["video_id"], "artist": g["artist"], "ts": g["ts"], "hour": g["hour"], "outcome": out, "weight": w, "is_explicit": is_exp})
+        chron.append({"video_id": g["video_id"], "artist": g["artist"], "ts": g["ts"], "hour": g["hour"], "outcome": out, "weight": w, "is_explicit": is_exp, "completion": comp})
 
     markov = {}
     for i in range(len(chron) - 1):
@@ -1413,6 +1465,13 @@ def _build_play_signals_and_markov(limit_plays=80):
 
 
 def recommend_pro(payload: dict):
+    # Silnik mutuje tablice numpy pod engine_lock (worker). Bez blokady odczyt
+    # w trakcie vstack/append moze dac niespojne dlugosci meta vs wektory.
+    with engine_lock:
+        return _recommend_pro_impl(payload)
+
+
+def _recommend_pro_impl(payload: dict):
     excluded_ids = set(payload.get("recent_ids") or []) | set(payload.get("played_ids") or []) | set(payload.get("queued_ids") or [])
     current_id = str(payload.get("current_id") or "")
     current_artist = str(payload.get("current_artist") or "").lower().strip()
@@ -1426,11 +1485,15 @@ def recommend_pro(payload: dict):
     if not recent_artists and current_artist:
         recent_artists = [current_artist]
 
-    discovery = int(payload.get("discovery") or 45)
-    energy_slider = int(payload.get("energy") or 65)
-    bpm_match = int(payload.get("bpm_match") or 80)
+    _d = payload.get("discovery")
+    _e = payload.get("energy")
+    _b = payload.get("bpm_match")
+    _l = payload.get("limit")
+    discovery = 45 if _d is None else int(_d)
+    energy_slider = 65 if _e is None else int(_e)
+    bpm_match = 80 if _b is None else int(_b)
     prompt_text = str(payload.get("prompt") or "").strip()
-    limit = max(1, min(24, int(payload.get("limit") or 6)))
+    limit = max(1, min(24, 6 if _l is None else int(_l)))
 
     bucket_name, bucket_hours = get_time_bucket()
     placeholders = ",".join("?" for _ in bucket_hours)
@@ -1452,8 +1515,8 @@ def recommend_pro(payload: dict):
     n = len(engine.meta)
     curr_idx = engine.id_to_idx.get(current_id)
     intent = parse_prompt_intent(prompt_text, engine)
-    if "bez wokal" in prompt_text.lower() or "instrumental" in prompt_text.lower():
-        intent["w_mel"] = 0.08
+    # Uwaga: parse_prompt_intent juz ustawia w_mel=0.03 dla "bez wokal"/"instrumental".
+    # Wczesniej ten blok nadpisywal je na 0.08, oslabiajac filtr instrumentalny.
 
     q_session = np.zeros(engine.mert.shape[1], dtype=np.float32)
     q_long = np.zeros(engine.mert.shape[1], dtype=np.float32)
@@ -1493,7 +1556,9 @@ def recommend_pro(payload: dict):
             neg_vecs.append(engine.mert[ix])
             neg_weights.append(abs(ps["weight"]) * math.exp(-(age_sec / 60.0) / 25.0))
         elif ps["weight"] > 0.12:
-            lw = ps["weight"] * (1.25 if ps["is_explicit"] else 0.85)
+            # Glebsze zaangazowanie (wyzszy completion) -> mocniejszy sygnal pozytywny.
+            comp_boost = 0.70 + 0.55 * float(ps.get("completion") or 0.0)
+            lw = ps["weight"] * (1.25 if ps["is_explicit"] else 0.85) * comp_boost
             q_long += lw * engine.mert[ix]
             if age_sec <= 5400 and pos_cnt < 14 and ps["video_id"] not in (rejected_id, current_id):
                 sw = ps["weight"] * math.exp(-(age_sec / 60.0) / 35.0)
@@ -1534,18 +1599,47 @@ def recommend_pro(payload: dict):
     s_norm = float(np.linalg.norm(q_session))
     if s_norm > 1e-5:
         q_mert = q_session / s_norm
-        curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
-        q_mert = 0.84 * q_mert + 0.16 * engine.clusters[curr_cluster_idx]
+        if engine.clusters:
+            curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
+            q_mert = 0.84 * q_mert + 0.16 * engine.clusters[curr_cluster_idx]
         if np.linalg.norm(q_long) > 1e-5: q_mert = 0.85 * q_mert + 0.15 * norm_v(q_long)
         if np.linalg.norm(q_time) > 1e-5: q_mert = 0.88 * q_mert + 0.12 * norm_v(q_time)
     elif np.linalg.norm(q_long) > 1e-5:
         q_mert = norm_v(q_long)
-        curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
+        if engine.clusters:
+            curr_cluster_idx = int(np.argmax([float(np.dot(c, q_mert)) for c in engine.clusters]))
     elif np.linalg.norm(q_time) > 1e-5:
         q_mert = norm_v(q_time)
     else:
-        curr_cluster_idx = random.randrange(len(engine.clusters))
-        q_mert = engine.clusters[curr_cluster_idx].copy()
+        if not engine.clusters:
+            q_mert = np.zeros(engine.mert.shape[1], dtype=np.float32)
+            curr_cluster_idx = 0
+        else:
+            # Wybor klastra proporcjonalnie do "masy" gustu z tracks_cache (taste_score > 0)
+            # zamiast czysto losowego - cold start lepiej trafia w to, co user lubi.
+            curr_cluster_idx = random.randrange(len(engine.clusters))
+            best_mass, best_j = -1.0, curr_cluster_idx
+            for j, c in enumerate(engine.clusters):
+                mass = 0.0
+                for vid, cr in cache_rows.items():
+                    ix = engine.id_to_idx.get(vid)
+                    if ix is None: continue
+                    ts_ = float(cr.get("taste_score") or 0.0)
+                    if ts_ <= 0: continue
+                    mass += ts_ * max(0.0, float(np.dot(engine.mert[ix], c)))
+                if mass > best_mass:
+                    best_mass, best_j = mass, j
+            if best_mass > 0:
+                curr_cluster_idx = best_j
+            q_mert = engine.clusters[curr_cluster_idx].copy()
+        # Multi-space cold start: jesli mamy centroidy timbre/rhythm/melody dla tego klastra,
+        # ustaw je zamiast domyslnych wag (dzieki temu 1. rekomendacja nie jest losowa).
+        if engine.clusters_tim and curr_cluster_idx < len(engine.clusters_tim) and engine.clusters_tim[curr_cluster_idx] is not None:
+            q_tim = engine.clusters_tim[curr_cluster_idx].copy()
+        if engine.clusters_rhy and curr_cluster_idx < len(engine.clusters_rhy) and engine.clusters_rhy[curr_cluster_idx] is not None:
+            q_rhy = engine.clusters_rhy[curr_cluster_idx].copy()
+        if engine.clusters_mel and curr_cluster_idx < len(engine.clusters_mel) and engine.clusters_mel[curr_cluster_idx] is not None:
+            q_mel = engine.clusters_mel[curr_cluster_idx].copy()
 
     if skip_trigger == "skip_mood" and len(engine.clusters) >= 2 and curr_is_rejected:
         q_mert = 0.65 * norm_v(q_mert) + 0.35 * engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)]
@@ -1562,16 +1656,31 @@ def recommend_pro(payload: dict):
             if dn > 1e-6:
                 q_mert = q_mert - (0.24 * nw) * (v_diff / dn)
         q_mert = norm_v(q_mert)
+    # Po odjeciu negatywow wektor moze sie wyzerowac - wtedy kazdy dot() da 0
+    # i cala rekomendacja bedzie plaska. Fallback do klastra/sesji.
+    if q_mert is None:
+        if s_norm > 1e-5:
+            q_mert = norm_v(q_session)
+        if q_mert is None and engine.clusters:
+            q_mert = engine.clusters[curr_cluster_idx % len(engine.clusters)].copy()
+        if q_mert is None:
+            q_mert = np.zeros(engine.mert.shape[1], dtype=np.float32)
 
     q_mel, q_rhy, q_tim, q_mu = norm_v(q_mel), norm_v(q_rhy), norm_v(q_tim), norm_v(q_mu)
 
     audio_sim = intent["w_mert"] * (engine.mert @ q_mert)
     used_w = intent["w_mert"]
-    if s_norm > 1e-5:
-        if q_tim is not None: audio_sim += intent["w_tim"] * (engine.tim @ q_tim); used_w += intent["w_tim"]
-        if q_rhy is not None: audio_sim += intent["w_rhy"] * (engine.rhy @ q_rhy); used_w += intent["w_rhy"]
-        if q_mel is not None: audio_sim += intent["w_mel"] * (engine.mel @ q_mel); used_w += intent["w_mel"]
-        if q_mu is not None: audio_sim += intent["w_mulan"] * (engine.mulan @ q_mu); used_w += intent["w_mulan"]
+    # Uzywamy MERIT-timbre/rhythm/melody zawsze gdy wektor jest dostepny
+    # (wczesniej warunek s_norm > 1e-5 blokowal cold-start, gdzie q_tim/rhy/mel
+    # pochodza z centroidow klastra, a nie z sesji).
+    if q_tim is not None and engine.tim is not None:
+        audio_sim += intent["w_tim"] * (engine.tim @ q_tim); used_w += intent["w_tim"]
+    if q_rhy is not None and engine.rhy is not None:
+        audio_sim += intent["w_rhy"] * (engine.rhy @ q_rhy); used_w += intent["w_rhy"]
+    if q_mel is not None and engine.mel is not None:
+        audio_sim += intent["w_mel"] * (engine.mel @ q_mel); used_w += intent["w_mel"]
+    if q_mu is not None and engine.mulan is not None:
+        audio_sim += intent["w_mulan"] * (engine.mulan @ q_mu); used_w += intent["w_mulan"]
     audio_sim = audio_sim / used_w + intent["meta_bonus"]
 
     for nv, nw in zip(neg_vecs, neg_weights):
@@ -1587,6 +1696,18 @@ def recommend_pro(payload: dict):
     d_norm = discovery / 100.0
     dj_w = (bpm_match / 100.0) * 0.28
     fit = np.full(n, -999.0, dtype=np.float32)
+
+    # Artyści ostatnio pomijani (skip_mood/dislike w ciagu 1h) -> miekki penalty,
+    # zeby nie odpalac "tej samej piosenki obok" tylko dlatego, ze audio_sim jest wysokie.
+    skip_artists = set()
+    for ps in play_signals:
+        if ps["outcome"] in ("skip_mood", "skip_dislike") and (now - ps["ts"]) < 3600:
+            a = str(ps.get("artist") or "").lower().strip()
+            if a: skip_artists.add(a)
+
+    # Exploration bonus (UCB-like) rosnie z suwakiem discovery - daje szanse nowym utworom
+    # zamiast monopolizacji topki przez kilka pewniakow.
+    explore_k = 0.10 * max(0.0, d_norm - 0.35)
 
     for i in range(n):
         vid = engine.meta[i]["id"]
@@ -1619,7 +1740,18 @@ def recommend_pro(payload: dict):
             k = (0.5 - d_norm) * 2.0
             disc_sc = (0.28 * k if engine.is_seed[i] else 0.0) + 0.16 * k * max(0.0, taste_sat)
 
-        fit[i] = float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc - fatigue
+        artist_pen = 0.0
+        if skip_artists:
+            cand_art = str(engine.meta[i].get("artist") or "").lower().strip()
+            if cand_art and cand_art in skip_artists:
+                artist_pen = 0.18
+
+        # Deterministic pseudo-random exploration (stabilne w obrebie sesji)
+        expl = explore_k * (1.0 / math.sqrt(1.0 + p_cnt + 0.5 * s_cnt)) * (
+            (int(hashlib.md5(vid.encode("utf-8")).hexdigest()[:8], 16) % 1000) / 1000.0
+        )
+
+        fit[i] = float(audio_sim[i]) + 0.14 * taste_sat + redisc + disc_sc - fatigue - artist_pen + expl
 
     alt_cluster = engine.clusters[(curr_cluster_idx + 1) % len(engine.clusters)] if len(engine.clusters) >= 2 else None
     order = np.argsort(fit)[::-1]
@@ -1694,6 +1826,16 @@ def recommend_pro(payload: dict):
         beams = next_beams[:4]
 
     best_path = beams[0]["path"] if beams else []
+    # Gwarancja roznorodnosci: jesli beam zwrocil za malo utworow (np. limit > liczba
+    # kandydatow albo wszystko zostalo odfiltrowane), dobierzemy z cand_pool.
+    if len(best_path) < limit and cand_pool:
+        used = set(best_path)
+        for ix in cand_pool:
+            if len(best_path) >= limit:
+                break
+            if ix not in used:
+                best_path.append(ix)
+                used.add(ix)
     picked, prev_r = [], start_prev
     for step_idx, best_i in enumerate(best_path):
         m = engine.meta[best_i]
@@ -1780,17 +1922,40 @@ class PulseHandler(SimpleHTTPRequestHandler):
         if path == "/api/local-file":
             qs = parse_qs(urlparse(self.path).query)
             fpath = os.path.realpath((qs.get("path") or [""])[0])
-            allowed = any(os.path.isdir(d) and fpath.startswith(os.path.realpath(d)) for d in MUSIC_DIRS)
+            # Bez os.sep prefix-check przepuscilby np. /storage/music_evil/x.mp3
+            allowed = False
+            for d in MUSIC_DIRS:
+                if not os.path.isdir(d):
+                    continue
+                rd = os.path.realpath(d)
+                try:
+                    if os.path.commonpath([fpath, rd]) == rd:
+                        allowed = True
+                        break
+                except ValueError:
+                    continue
             if not allowed or not os.path.isfile(fpath):
                 return self.send_json({"error": "Not found"}, status=404)
             mime = mimetypes.guess_type(fpath)[0] or "audio/mpeg"
             size = os.path.getsize(fpath)
             range_hdr = self.headers.get("Range")
             if range_hdr and range_hdr.startswith("bytes="):
-                pts = range_hdr.replace("bytes=", "").split("-")
-                start = int(pts[0]) if pts[0] else 0
-                end = int(pts[1]) if len(pts) > 1 and pts[1] else size - 1
-                end = min(end, size - 1)
+                spec = range_hdr.replace("bytes=", "").split(",")[0].strip()
+                pts = spec.split("-")
+                try:
+                    if not pts[0]:
+                        # suffix range: bytes=-N -> ostatnie N bajtow
+                        suffix = int(pts[1]) if len(pts) > 1 and pts[1] else 0
+                        suffix = max(0, min(suffix, size))
+                        start = size - suffix
+                        end = size - 1
+                    else:
+                        start = int(pts[0])
+                        end = int(pts[1]) if len(pts) > 1 and pts[1] else size - 1
+                except ValueError:
+                    return self.send_json({"error": "Bad Range"}, status=416)
+                start = max(0, min(start, max(0, size - 1)))
+                end = max(start, min(end, size - 1))
                 length = max(0, end - start + 1)
                 self.send_response(206)
                 self.send_header("Content-Type", mime)
@@ -1957,6 +2122,11 @@ def get_taste_context():
 
 
 from local_worker import LocalIndexerWorker
+
+# Tabele (worker_pending, tracks_cache, events, favorite_artists...) musza istniec
+# ZANIM worker zaladuje pending queue i ZANIM zacznie uzywac artist_db_fn/taste_context_fn.
+init_db()
+
 worker = LocalIndexerWorker(
     BASE_DIR,
     engine,

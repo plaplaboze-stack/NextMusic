@@ -3082,15 +3082,11 @@
         const d = await res.json();
         const tracks = d.tracks || [];
         if (tracks.length) {
-          if (chosen === 'Wszystko' && disc <= 45 && window.__baseQuickPicks?.length) {
-            state.quickPicks = [...window.__baseQuickPicks];
-            const qpIds = new Set(state.quickPicks.map(t => t.id));
-            const mixOnly = tracks.filter(t => !qpIds.has(t.id)).slice(0, 12);
-            window.__setHomeMixTracks?.(mixOnly.length ? mixOnly : tracks.slice(0, 12));
-          } else {
-            state.quickPicks = tracks.slice(0, 18);
-            window.__setHomeMixTracks?.(tracks.slice(18, 30).length ? tracks.slice(18, 30) : tracks.slice(0, 12));
-          }
+          // Szybki wybor jest zawsze ukladany przez lokalny silnik rekomendacji
+          // (zaleznie od suwakow sesji: discovery/energy/bpm_match). Nie przywracamy
+          // starych __baseQuickPicks, zeby zmiana suwakow realnie zmieniala szybki wybor.
+          state.quickPicks = tracks.slice(0, 18);
+          window.__setHomeMixTracks?.(tracks.slice(18, 30).length ? tracks.slice(18, 30) : tracks.slice(0, 12));
           if (state.view === 'home') render();
           if (!silent) showToast(chosen === 'Wszystko' ? `Widok główny (Nisza ${disc}%)` : `${chosen} · Nisza ${disc}%`);
           return;

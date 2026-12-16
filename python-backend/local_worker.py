@@ -192,7 +192,7 @@ class LocalIndexerWorker:
         try:
             with open(self.cfg_path, "w", encoding="utf-8") as f:
                 json.dump({"min_battery_pct": self.min_battery_pct, "batch_size": self.batch_size,
-            "continuous": self.continuous, "continuous": self.continuous}, f)
+            "continuous": self.continuous}, f)
         except Exception as e:
             self.log("ERR", f"Zapis konfiguracji: {e}")
 
@@ -236,20 +236,22 @@ class LocalIndexerWorker:
         vid = track.get("id") or track.get("video_id")
         if not vid or vid in self.seen_ids:
             return
-        self.seen_ids.add(vid)
+        # Najpierw probujemy wrzucic do kolejki; dopiero po sukcesie oznaczamy jako widziany.
+        # Wczesniej przy queue.Full vid trafial do seen_ids i utwor przepadal na zawsze.
         try:
             self.q.put_nowait(track)
-            with self.pending_lock:
-                if self.queue_db_fn: self.queue_db_fn("add", vid, track)
-                self.pending_items.append({
-                    "id": vid,
-                    "title": track.get("title", ""),
-                    "artist": track.get("artist", "Nieznany"),
-                    "thumb": track.get("thumb", ""),
-                    "source": track.get("_source_tag", "odkrywanie"),
-                })
         except queue.Full:
-            pass
+            return
+        self.seen_ids.add(vid)
+        with self.pending_lock:
+            if self.queue_db_fn: self.queue_db_fn("add", vid, track)
+            self.pending_items.append({
+                "id": vid,
+                "title": track.get("title", ""),
+                "artist": track.get("artist", "Nieznany"),
+                "thumb": track.get("thumb", ""),
+                "source": track.get("_source_tag", "odkrywanie"),
+            })
 
     def check_and_crawl_favorite_artist(self, artist_name):
         if not artist_name or artist_name.lower() in ("nieznany", "lokalna biblioteka", ""):
@@ -358,8 +360,9 @@ class LocalIndexerWorker:
         seeds = []
         if seed_track and (seed_track.get("id") or seed_track.get("video_id")):
             seeds.append(seed_track)
-        seeds.extend(ctx.get("top_tracks", []))
-        random.shuffle(seeds[1:])
+        rest_seeds = list(ctx.get("top_tracks", []))
+        random.shuffle(rest_seeds)
+        seeds.extend(rest_seeds)
 
         for sd in seeds[:3]:
             if len(found) >= batch_size:
@@ -372,7 +375,8 @@ class LocalIndexerWorker:
                 for item in tracks:
                     art = ((item.get("artists") or [{}])[0]).get("name", "Nieznany")
                     thumbs = item.get("thumbnail") or []
-                    if try_add(item.get("videoId"), item.get("title"), art, thumbs[-1]["url"] if thumbs else "", svid, f"z: {sd.get('title','')[:18]}"):
+                    th_url = (thumbs[-1].get("url", "") if thumbs and isinstance(thumbs[-1], dict) else "")
+                    if try_add(item.get("videoId"), item.get("title"), art, th_url, svid, f"z: {sd.get('title','')[:18]}"):
                         break
             except Exception as e:
                 self.log("ERR", f"watch_playlist blad: {e}")
@@ -391,7 +395,8 @@ class LocalIndexerWorker:
                         r_info = self.yt.get_artist(rel["browseId"])
                         for song in (r_info.get("songs") or {}).get("results", []):
                             thumbs = song.get("thumbnails") or []
-                            if try_add(song.get("videoId"), song.get("title"), rel.get("title", ""), thumbs[-1]["url"] if thumbs else "", sd.get("id") or sd.get("video_id") or "", "podobny artysta"):
+                            th_url = (thumbs[-1].get("url", "") if thumbs and isinstance(thumbs[-1], dict) else "")
+                            if try_add(song.get("videoId"), song.get("title"), rel.get("title", ""), th_url, sd.get("id") or sd.get("video_id") or "", "podobny artysta"):
                                 break
             except Exception as e:
                 self.log("ERR", f"related artists blad: {e}")
@@ -405,7 +410,8 @@ class LocalIndexerWorker:
                 for item in res:
                     art = ((item.get("artists") or [{}])[0]).get("name", "Nieznany")
                     thumbs = item.get("thumbnails") or []
-                    if try_add(item.get("videoId"), item.get("title"), art, thumbs[-1]["url"] if thumbs else "", "", f"szukane: {q}"):
+                    th_url = (thumbs[-1].get("url", "") if thumbs and isinstance(thumbs[-1], dict) else "")
+                    if try_add(item.get("videoId"), item.get("title"), art, th_url, "", f"szukane: {q}"):
                         break
             except Exception:
                 pass
@@ -478,7 +484,9 @@ class LocalIndexerWorker:
                     self.artist_progress[akey]["done"] += 1
 
             if self.q.empty():
-                if self.continuous and self._check_battery_allowed() and len(self.engine.meta) < 2500:
+                with self.engine_lock:
+                    indexed_now = len(self.engine.meta)
+                if self.continuous and self._check_battery_allowed() and indexed_now < 2500:
                     added = self.smart_discover(None, self.batch_size)
                     if added > 0:
                         continue

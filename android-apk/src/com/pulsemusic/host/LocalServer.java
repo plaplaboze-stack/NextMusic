@@ -90,7 +90,14 @@ public class LocalServer {
                 else if ("/api/album".equals(path)) sendJson(os, YtmClient.getAlbumTracks(qs.getOrDefault("browse_id", ""), engine));
                 else if ("/api/thumb".equals(path)) { Object[] th = YtmClient.fetchThumb(ctx, qs.getOrDefault("id", ""), qs.getOrDefault("u", "")); if (th == null) sendJson(os, new JSONObject().put("error", "404"), 404); else sendBytes(os, 200, (String) th[0], (byte[]) th[1]); }
                 else if ("/api/local-tracks".equals(path)) sendJson(os, new JSONObject().put("tracks", listLocalAudio()));
-                else if ("/api/local-file".equals(path)) serveLocalAudioFile(os, qs.getOrDefault("path", ""), hdrs.get("range"));
+                else if ("/api/local-file".equals(path)) {
+                    // Bylo: dowolny path z query -> odczyt dowolnego pliku na urzadzeniu.
+                    // Teraz: tylko katalogi muzyki publicznej.
+                    String rawPath = qs.getOrDefault("path", "");
+                    File lf = resolveAllowedLocalFile(rawPath);
+                    if (lf == null) sendBytes(os, 404, "text/plain", "404".getBytes("UTF-8"));
+                    else serveLocalAudioFile(os, lf.getAbsolutePath(), hdrs.get("range"));
+                }
                 else if ("/api/yt-audio".equals(path)) serveYtAudioStream(os, qs.getOrDefault("id", ""), hdrs.get("range"));
                 else if ("/api/track-beats".equals(path)) sendJson(os, getTrackBeatsPayload(qs.getOrDefault("id", ""), qs.getOrDefault("artist", ""), qs.getOrDefault("title", ""), qs.getOrDefault("url", "")));
                 else if ("/api/native-player/state".equals(path)) sendJson(os, MediaKeepAliveService.getPlaybackSnapshot());
@@ -265,7 +272,10 @@ public class LocalServer {
         try {
             if (localUrl != null && localUrl.contains("/api/local-file")) {
                 int idx = localUrl.indexOf("path=");
-                if (idx >= 0) srcFile = new File(URLDecoder.decode(localUrl.substring(idx + 5), "UTF-8"));
+                if (idx >= 0) {
+                    // Walidacja jak w /api/local-file: tylko pliki z biblioteki muzyki.
+                    srcFile = resolveAllowedLocalFile(URLDecoder.decode(localUrl.substring(idx + 5), "UTF-8"));
+                }
             }
             if ((srcFile == null || !srcFile.exists()) && !vid.isEmpty() && !vid.startsWith("local_")) {
                 srcFile = ensureYtAudioCached(vid);
@@ -391,7 +401,10 @@ public class LocalServer {
             if (trs == null) { trs = new JSONArray(); rec.put("tracks", trs); }
             int poolSize = rec.optInt("pool_size", trs.length());
             double maxFit = rec.optDouble("max_fit", 0.7);
-            boolean needOnline = !engine.ready || trs.length() < limit || (poolSize < Math.max(8, limit * 2) && maxFit < 0.36);
+            // Aplikacja jest zrodlem prawdy: YTM Radio wlaczamy tylko gdy lokalny silnik
+            // nie jest gotowy albo nie zwrocil zadnego utworu. Suwaki sesji (discovery/energy/bpm)
+            // sa zawsze przekazywane do lokalnego silnika w engine.recommendPro(...).
+            boolean needOnline = !engine.ready || trs.length() == 0;
             if (!needOnline) return rec;
 
             Set<String> excl = new HashSet<>();
@@ -424,8 +437,7 @@ public class LocalServer {
             }
 
             int addedOnline = 0;
-            int maxAdd = !engine.ready || trs.length() == 0 ? limit : Math.max(1, limit - trs.length());
-            if (trs.length() >= limit && poolSize < Math.max(8, limit * 2)) maxAdd = 2;
+            int maxAdd = limit;
 
             for (JSONObject c : cands) {
                 if (addedOnline >= maxAdd) break;
@@ -485,11 +497,54 @@ public class LocalServer {
         }
     }
 
+    /** Zwraca plik tylko jesli lezy w publicznym katalogu muzyki (MUSIC/DOWNLOADS) lub cache aplikacji. */
+    private File resolveAllowedLocalFile(String rawPath) {
+        if (rawPath == null || rawPath.isEmpty()) return null;
+        try {
+            File f = new File(rawPath).getCanonicalFile();
+            if (!f.isFile()) return null;
+            File[] roots = new File[]{
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC).getCanonicalFile(),
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).getCanonicalFile(),
+                ctx.getCacheDir().getCanonicalFile(),
+            };
+            String fp = f.getPath();
+            for (File r : roots) {
+                if (r == null) continue;
+                String rp = r.getPath();
+                if (fp.equals(rp) || fp.startsWith(rp + File.separator)) return f;
+            }
+        } catch (Throwable ignored) {}
+        return null;
+    }
+
     private void serveLocalAudioFile(OutputStream os, String pathStr, String rangeHdr) throws IOException {
         File f = new File(pathStr); if (!f.exists() || !f.isFile()) { sendBytes(os, 404, "text/plain", "404".getBytes("UTF-8")); return; }
         String n = f.getName().toLowerCase(), mime = n.endsWith(".flac") ? "audio/flac" : ((n.endsWith(".m4a") || n.endsWith(".audio")) ? "audio/mp4" : (n.endsWith(".ogg") ? "audio/ogg" : "audio/mpeg"));
         long size = f.length(), start = 0, end = size - 1; boolean partial = false;
-        if (rangeHdr != null && rangeHdr.startsWith("bytes=")) { partial = true; String[] p = rangeHdr.replace("bytes=", "").split("-"); if (p.length > 0 && !p[0].isEmpty()) start = Long.parseLong(p[0]); if (p.length > 1 && !p[1].isEmpty()) end = Math.min(size - 1, Long.parseLong(p[1])); }
+        if (rangeHdr != null && rangeHdr.startsWith("bytes=")) {
+            try {
+                String spec = rangeHdr.substring(6).split(",")[0].trim();
+                String[] p = spec.split("-", -1);
+                if (p.length > 0 && !p[0].isEmpty()) {
+                    start = Long.parseLong(p[0]);
+                    if (p.length > 1 && !p[1].isEmpty()) end = Math.min(size - 1, Long.parseLong(p[1]));
+                } else if (p.length > 1 && !p[1].isEmpty()) {
+                    // suffix range: bytes=-N -> ostatnie N bajtow
+                    long suffix = Math.min(size, Long.parseLong(p[1]));
+                    start = size - suffix;
+                }
+                // Poza zakresem -> 416
+                if (start < 0 || start >= size || end < start) {
+                    os.write(("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + size + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").getBytes("US-ASCII"));
+                    os.flush();
+                    return;
+                }
+                partial = true;
+            } catch (Throwable bad) {
+                start = 0; end = size - 1; partial = false;
+            }
+        }
         long len = Math.max(0, end - start + 1);
         os.write(("HTTP/1.1 " + (partial ? "206 Partial Content" : "200 OK") + "\r\nContent-Type: " + mime + "\r\nAccept-Ranges: bytes\r\n" + (partial ? ("Content-Range: bytes " + start + "-" + end + "/" + size + "\r\n") : "") + "Content-Length: " + len + "\r\nConnection: close\r\n\r\n").getBytes("US-ASCII"));
         RandomAccessFile raf = new RandomAccessFile(f, "r"); raf.seek(start); byte[] buf = new byte[16384]; long left = len;

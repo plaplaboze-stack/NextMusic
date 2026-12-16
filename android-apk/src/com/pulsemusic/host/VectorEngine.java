@@ -18,6 +18,10 @@ public class VectorEngine {
     public float[][] dspVec;
     public boolean[] isSeed;
     public List<float[]> clusters = new ArrayList<>();
+    // Multi-space centroidy klastrow (timbre/rhythm/melody) - ulepszaja cold start bez sesji.
+    public List<float[]> clustersTim = new ArrayList<>();
+    public List<float[]> clustersRhy = new ArrayList<>();
+    public List<float[]> clustersMel = new ArrayList<>();
     private final Context ctx;
     private final File indexFile, metaFile;
 
@@ -223,28 +227,56 @@ public class VectorEngine {
     }
 
     public synchronized void buildTasteClusters() {
-        clusters.clear(); if (n == 0) return;
+        clusters.clear(); clustersTim.clear(); clustersRhy.clear(); clustersMel.clear();
+        if (n == 0) return;
         List<Integer> seeds = new ArrayList<>();
         for (int i = 0; i < n; i++) if (isSeed[i]) seeds.add(i);
         if (seeds.size() < 3) { seeds.clear(); for (int i = 0; i < n; i++) seeds.add(i); }
         int k = Math.min(5, Math.max(1, seeds.size() / 4));
+        int[] labels = new int[seeds.size()];
         if (k <= 1) {
             float[] c = new float[dMert];
             for (int ix : seeds) for (int j = 0; j < dMert; j++) c[j] += mert[ix][j];
-            normVec(c); clusters.add(c); return;
+            normVec(c); clusters.add(c);
+            buildSubCentroid(0, seeds, labels, 0, tim, dTim, clustersTim);
+            buildSubCentroid(0, seeds, labels, 0, rhy, dRhy, clustersRhy);
+            buildSubCentroid(0, seeds, labels, 0, mel, dMel, clustersMel);
+            return;
         }
         Random rng = new Random(42); float[][] cents = new float[k][dMert]; Set<Integer> used = new HashSet<>();
         for (int j = 0; j < k; j++) { int p; do { p = seeds.get(rng.nextInt(seeds.size())); } while (!used.add(p)); System.arraycopy(mert[p], 0, cents[j], 0, dMert); }
         for (int it = 0; it < 8; it++) {
             float[][] sums = new float[k][dMert]; int[] cnts = new int[k];
-            for (int ix : seeds) {
+            for (int si = 0; si < seeds.size(); si++) {
+                int ix = seeds.get(si);
                 int best = 0; float bs = -999f;
                 for (int j = 0; j < k; j++) { float s = dot(mert[ix], cents[j]); if (s > bs) { bs = s; best = j; } }
+                labels[si] = best;
                 cnts[best]++; for (int d = 0; d < dMert; d++) sums[best][d] += mert[ix][d];
             }
             for (int j = 0; j < k; j++) if (cnts[j] > 0) { normVec(sums[j]); cents[j] = sums[j]; }
         }
         for (int j = 0; j < k; j++) clusters.add(cents[j]);
+        for (int j = 0; j < k; j++) {
+            buildSubCentroid(j, seeds, labels, j, tim, dTim, clustersTim);
+            buildSubCentroid(j, seeds, labels, j, rhy, dRhy, clustersRhy);
+            buildSubCentroid(j, seeds, labels, j, mel, dMel, clustersMel);
+        }
+    }
+
+    private void buildSubCentroid(int outIdx, List<Integer> seeds, int[] labels, int clusterId,
+                                  float[][] mat, int dim, List<float[]> out) {
+        while (out.size() <= outIdx) out.add(null);
+        if (mat == null) return;
+        float[] acc = new float[dim]; int cnt = 0;
+        for (int si = 0; si < seeds.size(); si++) {
+            if (labels[si] != clusterId) continue;
+            float[] v = mat[seeds.get(si)];
+            if (v == null) continue;
+            for (int d = 0; d < dim; d++) acc[d] += v[d];
+            cnt++;
+        }
+        if (cnt > 0) { normVec(acc); out.set(outIdx, acc); }
     }
 
     private static float[] parseDspVec(JSONArray arr) {
@@ -733,22 +765,36 @@ public class VectorEngine {
         if (Math.sqrt(sNorm) > 1e-5) {
             normVec(qSession);
             System.arraycopy(qSession, 0, qMert, 0, dMert);
-            float bs = -999f;
-            for (int j = 0; j < clusters.size(); j++) { float sc = dot(clusters.get(j), qMert); if (sc > bs) { bs = sc; currClusterIdx = j; } }
-            for (int d = 0; d < dMert; d++) qMert[d] = 0.84f * qMert[d] + 0.16f * clusters.get(currClusterIdx)[d];
+            if (!clusters.isEmpty()) {
+                float bs = -999f;
+                for (int j = 0; j < clusters.size(); j++) { float sc = dot(clusters.get(j), qMert); if (sc > bs) { bs = sc; currClusterIdx = j; } }
+                for (int d = 0; d < dMert; d++) qMert[d] = 0.84f * qMert[d] + 0.16f * clusters.get(currClusterIdx)[d];
+            }
             if (Math.sqrt(lNorm) > 1e-5) { normVec(qLong); for (int d = 0; d < dMert; d++) qMert[d] = 0.85f * qMert[d] + 0.15f * qLong[d]; }
             if (Math.sqrt(qtNorm) > 1e-5 && !partyOverride) { normVec(qTime); for (int d = 0; d < dMert; d++) qMert[d] = 0.90f * qMert[d] + 0.10f * qTime[d]; }
         } else if (Math.sqrt(lNorm) > 1e-5) {
             normVec(qLong);
             System.arraycopy(qLong, 0, qMert, 0, dMert);
-            float bs = -999f;
-            for (int j = 0; j < clusters.size(); j++) { float sc = dot(clusters.get(j), qMert); if (sc > bs) { bs = sc; currClusterIdx = j; } }
+            if (!clusters.isEmpty()) {
+                float bs = -999f;
+                for (int j = 0; j < clusters.size(); j++) { float sc = dot(clusters.get(j), qMert); if (sc > bs) { bs = sc; currClusterIdx = j; } }
+            }
         } else if (Math.sqrt(qtNorm) > 1e-5 && !partyOverride) {
             normVec(qTime);
             System.arraycopy(qTime, 0, qMert, 0, dMert);
         } else {
             currClusterIdx = clusters.isEmpty() ? 0 : new Random().nextInt(clusters.size());
             qMert = clusters.isEmpty() ? new float[dMert] : clusters.get(currClusterIdx).clone();
+        }
+        // Cold start: jesli sesja pusta (sNorm == 0) i mamy centroidy timbre/rhythm/melody,
+        // uzyj ich jako zapytania zamiast zer (dzieki temu 1. rekomendacja nie jest losowa).
+        if (Math.sqrt(sNorm) <= 1e-5) {
+            if (qTim != null && currClusterIdx < clustersTim.size() && clustersTim.get(currClusterIdx) != null)
+                qTim = clustersTim.get(currClusterIdx).clone();
+            if (qRhy != null && currClusterIdx < clustersRhy.size() && clustersRhy.get(currClusterIdx) != null)
+                qRhy = clustersRhy.get(currClusterIdx).clone();
+            if (qMel != null && currClusterIdx < clustersMel.size() && clustersMel.get(currClusterIdx) != null)
+                qMel = clustersMel.get(currClusterIdx).clone();
         }
 
         boolean fatiguePivot = false;
@@ -800,12 +846,15 @@ public class VectorEngine {
         }
 
         float skipEngShift = 0f, skipVocalBias = 0f;
+        // Boost DJ weight gdy skip mial inny BPM/Camelot niz referencja - odlozony boost,
+        // bo pozniej djWeight jest przeliczany od nowa (cw[4]).
+        float djSkipBoost = 1.0f;
         int refPIdx = !sessionPosIdxs.isEmpty() ? sessionPosIdxs.get(0) : -1;
         if (!negIdxs.isEmpty() && refPIdx >= 0) {
             int sIdx = negIdxs.get(0);
             if (energy[sIdx] - energy[refPIdx] > 0.15f) skipEngShift = -0.11f;
             else if (energy[refPIdx] - energy[sIdx] > 0.15f) skipEngShift = 0.09f;
-            if (bpmScore(bpm[refPIdx], bpm[sIdx]) < 0.55f || camelotScore(camelot[refPIdx], camelot[sIdx]) < 0.50f) djWeight = Math.min(0.42f, djWeight * 1.30f);
+            if (bpmScore(bpm[refPIdx], bpm[sIdx]) < 0.55f || camelotScore(camelot[refPIdx], camelot[sIdx]) < 0.50f) djSkipBoost = 1.30f;
             if (tim != null && rhy != null && dot(rhy[refPIdx], rhy[sIdx]) > 0.72f && dot(tim[refPIdx], tim[sIdx]) < 0.65f) wTim *= 1.30f;
             if (vocalness[sIdx] >= 0f && vocalness[refPIdx] >= 0f && vocalness[sIdx] - vocalness[refPIdx] > 0.22f) skipVocalBias = 0.14f;
         }
@@ -863,7 +912,7 @@ public class VectorEngine {
         float engSigma = 0.24f - 0.11f * Math.abs(baseEng - 0.5f) * 2f;
         float engPoolW = 0.45f + 0.25f * Math.abs(baseEng - 0.5f) * 2f;
         float bpmSigma = 0.22f - 0.17f * (bpmMatch / 100f);
-        djWeight = (bpmMatch / 100f) * Math.max(cw[4], 0.44f);
+        djWeight = Math.min(0.42f, (bpmMatch / 100f) * Math.max(cw[4], 0.44f) * djSkipBoost);
         engWeight = Math.max(cw[5], 0.38f);
         novWeight = Math.max(cw[6], 0.30f);
         Integer startPrev = (!transFromId.isEmpty() && !transFromId.equals(rejectedId)) ? idToIdx.get(transFromId) : null;
@@ -887,16 +936,24 @@ public class VectorEngine {
                 for (float[] anc : sessionAnchors) smMax = Math.max(smMax, dot(mert[i], anc));
                 sm = 0.45f * sm + 0.55f * smMax;
             }
-            float st = (qTim != null && sNorm > 1e-5) ? dot(tim[i], qTim) : sm;
-            float sr = (qRhy != null && sNorm > 1e-5) ? dot(rhy[i], qRhy) : sm;
-            float sl = (qMel != null && sNorm > 1e-5) ? dot(mel[i], qMel) : sm;
+            // Uwaga: wczesniej sub-wektory MERIT byly bramkowane przez sNorm > 1e-5
+            // (norma sesji). W cold-starcie sesja jest pusta -> sNorm == 0, a qTim/qRhy/qMel
+            // pochodzily juz z centroidow klastra, wiec i tak byly ignorowane.
+            // Teraz wystarczy, ze wektor jest dostepny (moga byc z klastra).
+            boolean hasTim = qTim != null && tim != null;
+            boolean hasRhy = qRhy != null && rhy != null;
+            boolean hasMel = qMel != null && mel != null;
+            boolean hasMu = qMu != null && mulan != null;
+            float st = hasTim ? dot(tim[i], qTim) : sm;
+            float sr = hasRhy ? dot(rhy[i], qRhy) : sm;
+            float sl = hasMel ? dot(mel[i], qMel) : sm;
             sMertArr[i] = sm; sTimArr[i] = st; sRhyArr[i] = sr; sMelArr[i] = sl;
 
             float as = wMert * sm, uw = wMert;
-            if (qTim != null && sNorm > 1e-5) { as += wTim * st; uw += wTim; }
-            if (qRhy != null && sNorm > 1e-5) { as += wRhy * sr; uw += wRhy; }
-            if (qMel != null && sNorm > 1e-5) { as += wMel * sl; uw += wMel; }
-            if (qMu != null && sNorm > 1e-5) { as += wMulan * dot(mulan[i], qMu); uw += wMulan; }
+            if (hasTim) { as += wTim * st; uw += wTim; }
+            if (hasRhy) { as += wRhy * sr; uw += wRhy; }
+            if (hasMel) { as += wMel * sl; uw += wMel; }
+            if (hasMu) { as += wMulan * dot(mulan[i], qMu); uw += wMulan; }
 
             float dspBonus = (hasDspQuery && dspVec != null && dspVec[i] != null) ? (0.10f * dot(dspVec[i], qDsp)) : 0f;
 
